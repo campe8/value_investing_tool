@@ -31,7 +31,7 @@ from typing import Optional
 
 from . import statement_fields
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 MAX_IDENTIFIER = 63  # limite di PostgreSQL per i nomi di colonna
 
 
@@ -93,6 +93,34 @@ CREATE TABLE IF NOT EXISTS storico_prezzi (
     dividend  DOUBLE PRECISION,   -- dividendo staccato quel giorno (NULL se nessuno)
     split     DOUBLE PRECISION,   -- rapporto di split quel giorno, es. 2 = 2:1 (NULL se nessuno)
     PRIMARY KEY (ticker, date)
+);
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS cik INTEGER;
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS sec_updated_at TIMESTAMPTZ;
+-- Dati di bilancio depositati alla SEC (EDGAR, XBRL): un valore per voce, periodo e documento.
+-- La data di deposito (`filed`) permette di sapere cosa era noto a una certa data.
+CREATE TABLE IF NOT EXISTS fatti_sec (
+    ticker     TEXT NOT NULL REFERENCES companies(ticker) ON DELETE CASCADE,
+    tag        TEXT NOT NULL,      -- voce della tassonomia (es. us-gaap:Revenues -> Revenues)
+    unit       TEXT NOT NULL,      -- USD, shares, USD/shares, ...
+    start_date DATE,               -- inizio periodo (NULL per i valori di stato patrimoniale)
+    end_date   DATE NOT NULL,      -- fine periodo o data di riferimento
+    value      DOUBLE PRECISION NOT NULL,
+    form       TEXT,               -- 10-K, 10-Q, 10-K/A, ...
+    filed      DATE NOT NULL,      -- data di deposito del documento
+    accn       TEXT,               -- numero del documento SEC
+    fy         INTEGER,
+    fp         TEXT
+);
+CREATE INDEX IF NOT EXISTS fatti_sec_ticker_tag ON fatti_sec (ticker, tag);
+CREATE TABLE IF NOT EXISTS backtest_runs (
+    id          SERIAL PRIMARY KEY,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    strategy    TEXT NOT NULL,
+    params      JSONB NOT NULL,
+    universe    TEXT,
+    config      JSONB NOT NULL,    -- periodo, T1, T2, costi, riferimento
+    metrics     JSONB NOT NULL,    -- rendimento annuo, giudizio, confronto, ...
+    quarters    JSONB NOT NULL     -- dettaglio per trimestre (titoli scelti, rendimenti)
 );
 """
 
@@ -166,8 +194,59 @@ def _init_schema(c) -> None:
         c.execute(STATEMENT_TABLE.format(table=table))
         _columns[table] = _existing_columns(c, table)
         _add_columns(c, table, cols)
+    c.execute(sec_views_sql())
     c.execute("INSERT INTO schema_info (id, version) VALUES (1, %s) "
               "ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version", (SCHEMA_VERSION,))
+
+
+SEC_ANNUAL_VIEW = """
+-- Ultima versione depositata di ogni valore annuale: voci di durata di un esercizio (350-380 giorni)
+-- e valori di stato patrimoniale alla data di fine di un esercizio.
+CREATE VIEW sec_annuali AS
+SELECT DISTINCT ON (f.ticker, f.tag, f.end_date) f.ticker, f.tag, f.end_date, f.value, f.filed, f.form
+FROM fatti_sec f
+WHERE f.unit IN ('USD', 'shares', 'USD/shares')
+  AND (
+    (f.start_date IS NOT NULL AND f.end_date - f.start_date BETWEEN 350 AND 380)
+    OR (f.start_date IS NULL AND EXISTS (
+        SELECT 1 FROM fatti_sec a
+        WHERE a.ticker = f.ticker AND a.end_date = f.end_date AND a.start_date IS NOT NULL
+          AND a.end_date - a.start_date BETWEEN 350 AND 380))
+  )
+ORDER BY f.ticker, f.tag, f.end_date, f.filed DESC
+"""
+
+
+def sec_views_sql() -> str:
+    """Viste sec_conto_economico / sec_stato_patrimoniale / sec_cash_flow: un esercizio per riga,
+    una colonna per voce. Ricreate a ogni avvio, così seguono l'elenco delle voci in `sec_fields`."""
+    from .sec_fields import SEC_SECTIONS
+
+    parts = ["CREATE INDEX IF NOT EXISTS fatti_sec_ticker_end ON fatti_sec (ticker, end_date)",
+             f"DROP VIEW IF EXISTS {', '.join(SEC_SECTIONS)}, sec_annuali", SEC_ANNUAL_VIEW]
+    for view, tags in SEC_SECTIONS.items():
+        cols = ",\n  ".join(f"MAX(value) FILTER (WHERE tag = '{t}') AS {column_name(t)}" for t in tags)
+        tag_list = ", ".join(f"'{t}'" for t in tags)
+        parts.append(f"""CREATE VIEW {view} AS
+SELECT ticker, EXTRACT(YEAR FROM end_date - 7)::INTEGER AS year, end_date, MAX(filed) AS filed,
+  {cols}
+FROM sec_annuali WHERE tag IN ({tag_list})
+GROUP BY ticker, end_date""")
+    return ";\n".join(parts)
+
+
+def get_sec_statements(ticker: str) -> dict[str, dict[int, dict[str, float]]]:
+    """Bilanci SEC dalle viste: {vista: {anno: {voce: valore}}} (solo voci valorizzate)."""
+    from .sec_fields import SEC_SECTIONS
+
+    out: dict[str, dict[int, dict[str, float]]] = {}
+    with _conn() as c:
+        for view in SEC_SECTIONS:
+            rows = c.execute(f"SELECT * FROM {view} WHERE ticker = %s ORDER BY end_date", (ticker,)).fetchall()
+            out[view] = {r["year"]: {k: v for k, v in r.items()
+                                     if k not in ("ticker", "year", "end_date", "filed") and v is not None}
+                         for r in rows}
+    return out
 
 
 def _existing_columns(c, table: str) -> set[str]:
@@ -315,6 +394,45 @@ def save_prices(ticker: str, rows: list[dict], full: bool) -> None:
                 for r in rows:
                     cp.write_row([ticker, *(r.get(k) for k in PRICE_COLUMNS)])
         c.execute("UPDATE companies SET prices_updated_at = now() WHERE ticker = %s", (ticker,))
+
+
+# --- Bilanci SEC (EDGAR) -----------------------------------------------------
+
+SEC_COLUMNS = ["tag", "unit", "start_date", "end_date", "value", "form", "filed", "accn", "fy", "fp"]
+
+
+def save_sec_facts(ticker: str, cik: int, rows: list[dict]) -> None:
+    """Sostituisce tutti i dati SEC del titolo (EDGAR fornisce ogni volta lo storico completo)."""
+    with _conn() as c:
+        c.execute("UPDATE companies SET cik = %s, sec_updated_at = now() WHERE ticker = %s", (cik, ticker))
+        c.execute("DELETE FROM fatti_sec WHERE ticker = %s", (ticker,))
+        if rows:
+            with c.cursor() as cur, cur.copy(f"COPY fatti_sec (ticker, {', '.join(SEC_COLUMNS)}) FROM STDIN") as cp:
+                for r in rows:
+                    cp.write_row([ticker, *(r.get(k) for k in SEC_COLUMNS)])
+
+
+def get_sec_facts(ticker: str, tags: Optional[list[str]] = None) -> list[dict]:
+    q = f"SELECT {', '.join(SEC_COLUMNS)} FROM fatti_sec WHERE ticker = %s"
+    params: list = [ticker]
+    if tags:
+        q += " AND tag = ANY(%s)"
+        params.append(tags)
+    with _conn() as c:
+        return c.execute(q + " ORDER BY tag, end_date, filed", params).fetchall()
+
+
+# --- Backtest ----------------------------------------------------------------
+
+def save_backtest(strategy: str, params: dict, universe: Optional[str], config: dict, metrics: dict,
+                  quarters: list) -> int:
+    from psycopg.types.json import Jsonb
+
+    with _conn() as c:
+        return c.execute("INSERT INTO backtest_runs (strategy, params, universe, config, metrics, quarters) "
+                         "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                         (strategy, Jsonb(params), universe, Jsonb(config), Jsonb(metrics), Jsonb(quarters))
+                         ).fetchone()["id"]
 
 
 # --- Cambi -------------------------------------------------------------------

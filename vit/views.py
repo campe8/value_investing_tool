@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from . import db, statement_fields
+from . import db, sec_fields, statement_fields
 
 SECTIONS = [
     ("conto_economico", "Conto economico", statement_fields.CONTO_ECONOMICO),
@@ -53,24 +53,45 @@ def kind_for(col: str) -> str:
 _CATALOGUE = {table: [(db.column_name(k), label_for(k)) for k in keys] for table, _, keys in SECTIONS}
 
 
-def statements_view(ticker: str) -> dict:
-    """Bilancio completo per sezione; solo le voci con almeno un valore, nell'ordine di Yahoo."""
-    stored = db.get_statements(ticker)
-    years = sorted({y for rows in stored.values() for y in rows})  # dal più vecchio (sx) al più recente (dx)
+_SEC_TITLES = {"sec_conto_economico": "Conto economico", "sec_stato_patrimoniale": "Stato patrimoniale",
+               "sec_cash_flow": "Cash flow"}
+
+
+def _sec_kind(tag: str) -> str:
+    if tag in sec_fields.PER_SHARE_TAGS:
+        return "per_share"
+    return "shares" if tag in sec_fields.SHARE_COUNT_TAGS else "money"
+
+
+def _build(stored: dict, catalogue: dict[str, list[tuple[str, str, str, bool]]], titles: dict[str, str]) -> dict:
+    """Sezioni con le sole voci valorizzate, anni dal più vecchio (sx) al più recente (dx)."""
+    years = sorted({y for rows in stored.values() for y in rows})
     sections = []
-    for table, title, _ in SECTIONS:
+    for table, title in titles.items():
         data = stored.get(table, {})
         present = {c for row in data.values() for c in row}
-        known = [(c, lbl) for c, lbl in _CATALOGUE[table] if c in present]
-        extra = sorted(present - {c for c, _ in known})  # voci non a catalogo (aggiunte da Yahoo)
-        items = known + [(c, c.replace("_", " ").title()) for c in extra]
+        known = [item for item in catalogue[table] if item[0] in present]
+        extra = sorted(present - {item[0] for item in known})  # voci fuori catalogo (aggiunte dal fornitore)
+        items = known + [(c, c.replace("_", " ").title(), kind_for(c), False) for c in extra]
         sections.append({
-            "id": table,
-            "title": title,
-            "rows": [{"key": c, "label": lbl, "kind": kind_for(c), "key_item": c in KEY_ITEMS,
-                      "values": {str(y): data.get(y, {}).get(c) for y in years}} for c, lbl in items],
+            "id": table, "title": title,
+            "rows": [{"key": c, "label": lbl, "kind": kind, "key_item": key,
+                      "values": {str(y): data.get(y, {}).get(c) for y in years}} for c, lbl, kind, key in items],
         })
     return {"years": years, "sections": sections}
+
+
+_YAHOO_CATALOGUE = {t: [(c, lbl, kind_for(c), c in KEY_ITEMS) for c, lbl in items] for t, items in _CATALOGUE.items()}
+_SEC_CATALOGUE = {view: [(db.column_name(t), sec_fields.SEC_LABELS.get(t) or label_for(t), _sec_kind(t), t in sec_fields.KEY_TAGS)
+                       for t in tags]
+                  for view, tags in sec_fields.SEC_SECTIONS.items()}
+
+
+def statements_view(ticker: str, source: str = "yahoo") -> dict:
+    """Bilancio per sezione. `source`: "yahoo" (tutte le voci, ultimi 4-5 anni) o "sec" (storico completo)."""
+    if source == "sec":
+        return _build(db.get_sec_statements(ticker), _SEC_CATALOGUE, _SEC_TITLES)
+    return _build(db.get_statements(ticker), _YAHOO_CATALOGUE, {t: title for t, title, _ in SECTIONS})
 
 
 def companies() -> list[dict]:

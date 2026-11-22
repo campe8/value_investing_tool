@@ -30,3 +30,15 @@ def test_statements_view_hides_empty_items_and_orders_years(monkeypatch):
     assert ce["rows"][1]["values"] == {"2023": None, "2024": 5.0}
     assert v["sections"][1]["rows"] == []
     assert v["sections"][2]["rows"][0]["label"] == "Voce Nuova"  # voce fuori catalogo
+
+
+def test_sec_statements_view(monkeypatch):
+    monkeypatch.setattr(db, "get_sec_statements", lambda t: {
+        "sec_conto_economico": {2010: {"net_income_loss": 5.0, "earnings_per_share_diluted": 1.2}},
+        "sec_stato_patrimoniale": {2010: {"assets": 9.0}}, "sec_cash_flow": {},
+    })
+    v = views.statements_view("X", "sec")
+    ce = {r["key"]: r for r in v["sections"][0]["rows"]}
+    assert v["years"] == [2010] and v["sections"][0]["title"] == "Conto economico"
+    assert ce["net_income_loss"]["label"] == "Net Income" and ce["net_income_loss"]["key_item"]
+    assert ce["earnings_per_share_diluted"]["kind"] == "per_share"

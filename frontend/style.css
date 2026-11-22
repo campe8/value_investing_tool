@@ -142,6 +142,7 @@ footer { text-align: center; color: var(--muted); font-size: 12px; padding: 20px
 .link-btn:hover { background: var(--surface-2); }
 
 /* Bilancio */
+.source-row { display: flex; gap: 10px; align-items: center; margin-top: 14px; flex-wrap: wrap; }
 .subtabs { display: flex; gap: 4px; margin: 16px 0 0; border-bottom: 1px solid var(--border); overflow-x: auto; }
 .subtab {
   background: none; border: none; border-bottom: 2px solid transparent; border-radius: 0;

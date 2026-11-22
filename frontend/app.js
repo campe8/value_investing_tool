@@ -377,6 +377,9 @@ function setCompany(ticker) {
 const STATEMENT_TABS = ["conto_economico", "stato_patrimoniale", "cash_flow"];
 let stData = null;
 let stSection = "conto_economico";
+// Fonte preferita: "sec" (storico completo, predefinita se disponibile) o "yahoo" (tutte le voci, ultimi anni)
+let stSource = "sec";
+try { stSource = localStorage.getItem("vit-st-source") || stSource; } catch { /* ignora */ }
 try { stSection = localStorage.getItem("vit-st-section") || stSection; } catch { /* ignora */ }
 let stOnlyKey = false;
 let stQuery = "";
@@ -389,7 +392,7 @@ async function runStatements(text) {
   const out = document.getElementById("st-result");
   out.innerHTML = `<div class="loading">Caricamento del bilancio di ${esc(ticker)}…</div>`;
   try {
-    stData = await api(`/api/statements/${encodeURIComponent(ticker)}`);
+    stData = await api(`/api/statements/${encodeURIComponent(ticker)}${stSource === "yahoo" ? "?source=yahoo" : ""}`);
     renderStatements();
   } catch (e) {
     stData = null;
@@ -418,7 +421,9 @@ function renderStatements() {
   const d = stData;
   const out = document.getElementById("st-result");
   if (!d) return;
-  const sec = d.sections.find((s) => s.id === stSection) || d.sections[0];
+  const sectionKey = (id) => id.replace(/^sec_/, "");  // stessa sotto-scheda per entrambe le fonti
+  const sec = d.sections.find((s) => sectionKey(s.id) === stSection) || d.sections[0];
+  const isSec = d.source === "sec";
   const q = stQuery.trim().toLowerCase();
   const rows = sec.rows.filter((r) => (!stOnlyKey || r.key_item) && (!q || r.label.toLowerCase().includes(q)));
   const updated = d.updated ? new Date(d.updated).toLocaleDateString("it-IT") : "–";
@@ -432,6 +437,11 @@ function renderStatements() {
       <div class="head-links"><button type="button" class="link-btn" data-goto="prices">Storico prezzi →</button>
         <button type="button" class="link-btn" data-goto="analyze">Analisi →</button></div>
     </div>
+    ${d.sources.length > 1 ? `<div class="source-row"><span class="hint">Fonte</span>
+      <div class="seg" role="group" aria-label="Fonte dei dati">
+        <button type="button" data-source="sec" class="${isSec ? "on" : ""}">SEC · storico completo</button>
+        <button type="button" data-source="yahoo" class="${isSec ? "" : "on"}">Yahoo Finance · tutte le voci</button>
+      </div></div>` : ""}
     <nav class="subtabs" role="tablist">
       ${d.sections.map((s) => `<button type="button" role="tab" class="subtab${s.id === sec.id ? " active" : ""}" data-section="${s.id}"
         aria-selected="${s.id === sec.id}">${esc(s.title)} <span class="count">${s.rows.length}</span></button>`).join("")}
@@ -448,12 +458,17 @@ function renderStatements() {
           ${d.years.map((y) => { const v = r.values[y]; return `<td class="num${v != null && v < 0 ? " negv" : ""}">${fmtItem(v, r.kind)}</td>`; }).join("")}</tr>`;
       }).join("") || `<tr><td colspan="${d.years.length + 1}" class="hint">Nessuna voce corrisponde alla ricerca.</td></tr>`}</tbody>
     </table></div>` : `<p class="hint">Nessun bilancio disponibile per questo titolo.</p>`}
-    <p class="hint">Voci e segni come su Yahoo Finance: le uscite di cassa (capex, dividendi, riacquisti di azioni) sono negative.
-      Le voci vuote per tutti gli anni non sono mostrate.${conv}</p>
+    <p class="hint">${isSec
+      ? `Bilanci annuali depositati alla SEC (formato XBRL, dal 2009 circa; i primi documenti riportano anche gli anni precedenti),
+        nell'ultima versione depositata. Voci US-GAAP: un'azienda usa solo alcune delle voci alternative (es. ricavi).
+        I pagamenti (capex, dividendi, riacquisti di azioni) sono positivi. Numero di azioni e valori per azione sono quelli
+        dichiarati all'epoca, non rettificati per gli split successivi.`
+      : `Voci e segni come su Yahoo Finance: le uscite di cassa (capex, dividendi, riacquisti di azioni) sono negative.${conv}`}
+      Le voci vuote per tutti gli anni non sono mostrate.</p>
   </div>`;
 
   out.querySelectorAll(".subtab").forEach((b) => b.addEventListener("click", () => {
-    stSection = b.dataset.section;
+    stSection = sectionKey(b.dataset.section);
     try { localStorage.setItem("vit-st-section", stSection); } catch { /* ignora */ }
     renderStatements();
   }));
@@ -464,6 +479,15 @@ function renderStatements() {
     renderStatements();
     const s2 = document.getElementById("st-search"); s2.focus(); s2.setSelectionRange(pos, pos);
   });
+  // Anni crescenti da sinistra a destra: si parte mostrando i più recenti
+  const wrap = out.querySelector(".statement-wrap");
+  if (wrap && !stQuery) wrap.scrollLeft = wrap.scrollWidth;
+  out.querySelectorAll("[data-source]").forEach((b) => b.addEventListener("click", () => {
+    if (b.dataset.source === d.source) return;
+    stSource = b.dataset.source;
+    try { localStorage.setItem("vit-st-source", stSource); } catch { /* ignora */ }
+    runStatements(d.ticker);
+  }));
   out.querySelector("#st-keyonly").addEventListener("change", (e) => { stOnlyKey = e.target.checked; renderStatements(); });
   bindGoto(out, d.ticker);
 }

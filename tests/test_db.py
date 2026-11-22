@@ -18,7 +18,7 @@ def test_db(monkeypatch):
     db.close()
     monkeypatch.setenv("DATABASE_URL", TEST_URL)
     with db._conn() as c:
-        c.execute("TRUNCATE companies, conto_economico, stato_patrimoniale, cash_flow, storico_prezzi, fx_rates")
+        c.execute("TRUNCATE companies, conto_economico, stato_patrimoniale, cash_flow, storico_prezzi, fatti_sec, fx_rates")
     yield
     db.close()
 

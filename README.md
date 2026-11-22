@@ -78,6 +78,31 @@ non deve interrogare il fornitore a ogni analisi:
 
 Lo stesso riepilogo è disponibile su `GET /api/db/status`.
 
+## Backtest delle strategie
+
+Le strategie (`vit/strategies.py`) sono regole di scelta dei titoli con parametri. Il backtest
+(`vit/backtest.py`) le prova sul passato senza "sbirciare il futuro":
+
+1. a ogni data x la strategia valuta le aziende con i bilanci degli anni [x − T1, x] **già depositati**
+   alla SEC a quella data e con il prezzo di x (`vit/history.py`);
+2. il portafoglio viene ribilanciato **ogni trimestre** e tenuto per T2 anni, dividendi inclusi;
+3. si ripete per ogni trimestre come data di partenza e si confronta con l'S&P 500 (SPY) e con
+   l'universo a pesi uguali.
+
+Giudizio sul rendimento annuo: < 10% scarso, 10–15% buono, 15–20% ottimo, > 20% eccellente.
+
+I bilanci storici (15+ anni, con data di deposito) vengono dalla SEC (EDGAR), solo per le società
+USA. La SEC chiede di identificarsi: impostare `SEC_USER_AGENT` (nome ed email) nel file `.env`.
+
+```powershell
+.venv\Scripts\python -m vit.sec sp500                                  # scarica i bilanci SEC
+.venv\Scripts\python -m vit.backtest --start 2012-01-01 --t1 5 --t2 3   # backtest
+.venv\Scripts\python -m vit.backtest --param target_return=0.12 --param max_positions=15
+```
+
+Limite importante: l'universo è l'S&P 500 **di oggi** (distorsione da sopravvivenza). Il confronto
+corretto è con l'"universo a pesi uguali", che ha lo stesso vantaggio.
+
 ## Test
 
 ```powershell
@@ -98,6 +123,10 @@ I test di integrazione su PostgreSQL partono solo se è impostata `TEST_DATABASE
 | `vit/analysis.py` | Metriche, checklist Graham/Buffett/Munger, DCF, rendimento atteso, punteggi, giudizio |
 | `vit/portfolio.py` | Selezione e pesatura del portafoglio |
 | `vit/universes.py` | Liste di titoli predefinite |
+| `vit/sec.py` | Bilanci storici dalla SEC (EDGAR) con data di deposito |
+| `vit/history.py` | Azienda come appariva a una data passata (point-in-time) |
+| `vit/strategies.py` | Strategie di scelta dei titoli, parametrizzate |
+| `vit/backtest.py` | Backtest con ribilanciamento trimestrale e finestre di test |
 | `vit/sp500.py` | Aggiorna la lista dell'S&P 500 da Wikipedia (`python -m vit.sp500`), salvata in `vit/sp500_tickers.py` |
 | `vit/main.py` | API REST (FastAPI) e servizio dell'interfaccia |
 | `frontend/` | Interfaccia web (HTML/CSS/JS, nessuna build) |

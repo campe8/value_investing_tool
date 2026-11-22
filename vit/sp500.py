@@ -43,6 +43,8 @@ def write(tickers: list[str]) -> None:
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")  # console Windows: accenti e simboli
     try:
         from .sp500_tickers import TICKERS as old
     except ImportError:

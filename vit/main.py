@@ -116,16 +116,29 @@ def companies():
 
 
 @app.get("/api/statements/{ticker}")
-def statements(ticker: str, refresh: bool = False):
-    """Bilancio completo (conto economico, stato patrimoniale, cash flow) nella valuta di bilancio."""
+def statements(ticker: str, source: Optional[Literal["sec", "yahoo"]] = None, refresh: bool = False):
+    """Bilancio (conto economico, stato patrimoniale, cash flow).
+
+    `source`: "sec" = storico completo dalla SEC (società USA, in USD), "yahoo" = tutte le voci
+    di Yahoo Finance degli ultimi anni, nella valuta di bilancio. Predefinito: SEC se disponibile.
+    """
     try:
         co = data_provider.get_company(ticker, use_cache=not refresh)
     except data_provider.DataError as e:
         raise HTTPException(404, str(e))
     row = db.get_company(co.ticker)
-    return {"ticker": co.ticker, "name": co.name, "currency": row["financial_currency"] or row["currency"],
-            "quote_currency": row["currency"], "updated": data_provider.data_dates(co.ticker)["fundamentals"],
-            **views.statements_view(co.ticker)}
+    has_sec = row.get("sec_updated_at") is not None
+    if source == "sec" and not has_sec:
+        raise HTTPException(404, f"Nessun bilancio SEC per {co.ticker} (disponibile solo per le società USA)")
+    source = source or ("sec" if has_sec else "yahoo")
+    iso = lambda d: d.isoformat(timespec="seconds") if d else None
+    if source == "sec":
+        currency, updated = "USD", iso(row["sec_updated_at"])
+    else:
+        currency, updated = row["financial_currency"] or row["currency"], data_provider.data_dates(co.ticker)["fundamentals"]
+    return {"ticker": co.ticker, "name": co.name, "currency": currency, "quote_currency": row["currency"],
+            "source": source, "sources": ["sec", "yahoo"] if has_sec else ["yahoo"], "updated": updated,
+            **views.statements_view(co.ticker, source)}
 
 
 @app.get("/api/prices/{ticker}")
