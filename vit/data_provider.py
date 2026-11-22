@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 import math
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 from . import db
@@ -26,7 +26,12 @@ log = logging.getLogger(__name__)
 
 QUOTE_TTL = timedelta(days=1)          # prezzo, capitalizzazione, dividendo
 FUNDAMENTALS_TTL = timedelta(days=30)  # bilanci annuali
+PRICES_TTL = timedelta(days=1)         # storico prezzi
 FX_TTL = timedelta(hours=6)
+# Aggiornamento incrementale dello storico: si riscaricano gli ultimi giorni già salvati
+# per verificare che Yahoo non abbia ricalcolato la serie (dividendi, split).
+PRICES_OVERLAP_DAYS = 10
+PRICES_TOLERANCE = 1e-4
 
 # Valute quotate in sottounità (es. pence): (valuta reale, divisore)
 SUBUNIT_CURRENCIES = {"GBp": ("GBP", 100), "GBX": ("GBP", 100), "ILA": ("ILS", 100), "ZAc": ("ZAR", 100)}
@@ -124,6 +129,36 @@ def _download_fx(src: str, dst: str) -> float:
     if hist is None or hist.empty:
         raise DataError(f"Tasso di cambio {src}/{dst} non disponibile")
     return float(hist["Close"].dropna().iloc[-1])
+
+
+def _download_prices(ticker: str, start: Optional[date] = None) -> list[dict]:
+    """Storico giornaliero da `start` (None = tutta la storia), nella valuta principale."""
+    import yfinance as yf
+
+    t = yf.Ticker(ticker)
+    try:
+        h = (t.history(start=start.isoformat(), auto_adjust=False, actions=True) if start
+             else t.history(period="max", auto_adjust=False, actions=True))
+        currency = (t.history_metadata or {}).get("currency")
+    except Exception as e:
+        raise DataError(f"Storico prezzi di {ticker} non disponibile: {e}") from e
+    if h is None or h.empty:
+        if start:
+            return []
+        raise DataError(f"Storico prezzi di {ticker} non disponibile")
+    _, div = _normalize_currency(currency)
+    rows = []
+    for ts, r in h.iterrows():
+        g = lambda col: _clean(r.get(col))
+        money = lambda col: (v / div if (v := g(col)) is not None else None)
+        vol, dividend, split = g("Volume"), g("Dividends"), g("Stock Splits")
+        rows.append({
+            "date": ts.date(), "open": money("Open"), "high": money("High"), "low": money("Low"),
+            "close": money("Close"), "adj_close": money("Adj Close"),
+            "volume": int(vol) if vol is not None else None,
+            "dividend": dividend / div if dividend else None, "split": split or None,
+        })
+    return rows
 
 
 def _parse_statement(df) -> dict[int, dict[str, float]]:
@@ -254,6 +289,61 @@ def get_company(ticker: str, use_cache: bool = True) -> CompanyData:
             row = db.get_company(ticker)
 
     return _build_company(row, db.get_statements(ticker))
+
+
+def _same(a: Optional[float], b: Optional[float]) -> bool:
+    if a is None or b is None:
+        return a is b
+    return abs(a - b) <= PRICES_TOLERANCE * max(abs(a), abs(b), 1e-9)
+
+
+def update_prices(ticker: str, force: bool = False) -> str:
+    """Aggiorna lo storico prezzi nel DB. Ritorna "full", "incremental" o "unchanged".
+
+    Incrementale: si scaricano solo i giorni dall'ultimo salvato (meno un margine). Se nel
+    margine i prezzi differiscono, o sono arrivati dividendi/split, Yahoo ha ricalcolato
+    la serie rettificata e lo storico viene riscaricato per intero.
+    """
+    ticker = ticker.strip().upper()
+    row = db.get_company(ticker)
+    if row is None:  # lo storico richiede l'anagrafica del titolo
+        get_company(ticker)
+        row = db.get_company(ticker)
+    if not force and not _is_stale(row.get("prices_updated_at"), PRICES_TTL):
+        return "unchanged"
+
+    last = None if force else db.last_price_date(ticker)
+    if last is not None:
+        start = last - timedelta(days=PRICES_OVERLAP_DAYS)
+        new = _download_prices(ticker, start)
+        saved = {r["date"]: r for r in db.get_prices(ticker, start=start)}
+        # L'ultimo giorno salvato può essere una seduta ancora in corso: non si confronta
+        overlap_ok = all(_same(r["close"], saved[r["date"]]["close"])
+                         and _same(r["adj_close"], saved[r["date"]]["adj_close"])
+                         for r in new if r["date"] in saved and r["date"] < last)
+        new_actions = any((r["dividend"] or r["split"])
+                          and (r["date"] not in saved or not _same(r["dividend"], saved[r["date"]]["dividend"])
+                               or not _same(r["split"], saved[r["date"]]["split"]))
+                          for r in new)
+        if overlap_ok and not new_actions:
+            db.save_prices(ticker, new, full=False)
+            return "incremental"
+        log.info("Storico di %s ricalcolato da Yahoo: riscarico tutto", ticker)
+    db.save_prices(ticker, _download_prices(ticker), full=True)
+    return "full"
+
+
+def get_prices(ticker: str, start: Optional[date] = None, end: Optional[date] = None,
+               interval: str = "1d", refresh: bool = False) -> list[dict]:
+    """Storico prezzi dal DB, aggiornandolo se scaduto. Se Yahoo non risponde si usano i dati salvati."""
+    ticker = ticker.strip().upper()
+    try:
+        update_prices(ticker, force=refresh)
+    except DataError:
+        if db.last_price_date(ticker) is None:
+            raise
+        log.warning("Storico di %s non aggiornato: uso quello salvato", ticker)
+    return db.get_prices(ticker, start, end, interval)
 
 
 def data_dates(ticker: str) -> dict:

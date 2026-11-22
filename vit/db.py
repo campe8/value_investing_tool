@@ -5,6 +5,7 @@ Tabelle:
 - `conto_economico`    \
 - `stato_patrimoniale`  > bilanci annuali completi: tutte le voci di Yahoo Finance, una riga per
 - `cash_flow`          /  (ticker, anno), nella valuta di bilancio (`companies.financial_currency`)
+- `storico_prezzi`     prezzi giornalieri (OHLC, chiusura rettificata, volume, dividendi, split)
 - `fx_rates`           tassi di cambio
 - `schema_info`        versione dello schema (per le migrazioni)
 
@@ -24,13 +25,13 @@ from __future__ import annotations
 import os
 import re
 import threading
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
 
 from . import statement_fields
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MAX_IDENTIFIER = 63  # limite di PostgreSQL per i nomi di colonna
 
 
@@ -79,7 +80,24 @@ CREATE TABLE IF NOT EXISTS fx_rates (
     rate       DOUBLE PRECISION NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS prices_updated_at TIMESTAMPTZ;
+CREATE TABLE IF NOT EXISTS storico_prezzi (
+    ticker    TEXT NOT NULL REFERENCES companies(ticker) ON DELETE CASCADE,
+    date      DATE NOT NULL,
+    open      DOUBLE PRECISION,
+    high      DOUBLE PRECISION,
+    low       DOUBLE PRECISION,
+    close     DOUBLE PRECISION,   -- rettificato per gli split (come su Yahoo)
+    adj_close DOUBLE PRECISION,   -- rettificato per split e dividendi
+    volume    BIGINT,
+    dividend  DOUBLE PRECISION,   -- dividendo staccato quel giorno (NULL se nessuno)
+    split     DOUBLE PRECISION,   -- rapporto di split quel giorno, es. 2 = 2:1 (NULL se nessuno)
+    PRIMARY KEY (ticker, date)
+);
 """
+
+PRICE_COLUMNS = ["date", "open", "high", "low", "close", "adj_close", "volume", "dividend", "split"]
+PRICE_INTERVALS = {"1d": None, "1wk": "week", "1mo": "month", "1y": "year"}
 
 STATEMENT_TABLE = """
 CREATE TABLE IF NOT EXISTS {table} (
@@ -246,6 +264,59 @@ def delete_company(ticker: str) -> None:
         c.execute("DELETE FROM companies WHERE ticker = %s", (ticker,))
 
 
+# --- Storico prezzi ----------------------------------------------------------
+
+def last_price_date(ticker: str) -> Optional[date]:
+    with _conn() as c:
+        return c.execute("SELECT MAX(date) d FROM storico_prezzi WHERE ticker = %s", (ticker,)).fetchone()["d"]
+
+
+def get_prices(ticker: str, start: Optional[date] = None, end: Optional[date] = None,
+               interval: str = "1d") -> list[dict]:
+    """Serie storica in ordine cronologico. `interval`: 1d, 1wk, 1mo, 1y (barre aggregate).
+
+    Nelle barre aggregate `date` è l'ultimo giorno di borsa del periodo.
+    """
+    if interval not in PRICE_INTERVALS:
+        raise ValueError(f"Intervallo non valido: {interval} (ammessi: {', '.join(PRICE_INTERVALS)})")
+    where = "ticker = %(t)s AND (%(s)s::date IS NULL OR date >= %(s)s) AND (%(e)s::date IS NULL OR date <= %(e)s)"
+    params = {"t": ticker, "s": start, "e": end}
+    unit = PRICE_INTERVALS[interval]
+    if unit is None:
+        q = f"SELECT {', '.join(PRICE_COLUMNS)} FROM storico_prezzi WHERE {where} ORDER BY date"
+    else:
+        q = f"""
+            SELECT MAX(date) AS date,
+                   (ARRAY_AGG(open ORDER BY date))[1] AS open,
+                   MAX(high) AS high, MIN(low) AS low,
+                   (ARRAY_AGG(close ORDER BY date DESC))[1] AS close,
+                   (ARRAY_AGG(adj_close ORDER BY date DESC))[1] AS adj_close,
+                   SUM(volume)::BIGINT AS volume,
+                   SUM(dividend) AS dividend,
+                   EXP(SUM(LN(split))) AS split
+            FROM storico_prezzi WHERE {where}
+            GROUP BY date_trunc('{unit}', date) ORDER BY 1"""
+    with _conn() as c:
+        return c.execute(q, params).fetchall()
+
+
+def save_prices(ticker: str, rows: list[dict], full: bool) -> None:
+    """Salva lo storico. `full=True` sostituisce tutta la serie del titolo, altrimenti
+    sostituisce solo i giorni dal primo di `rows` in poi. Aggiorna `prices_updated_at`."""
+    with _conn() as c:
+        if full:
+            c.execute("DELETE FROM storico_prezzi WHERE ticker = %s", (ticker,))
+        elif rows:
+            c.execute("DELETE FROM storico_prezzi WHERE ticker = %s AND date >= %s",
+                      (ticker, min(r["date"] for r in rows)))
+        if rows:
+            with c.cursor() as cur, cur.copy(
+                    f"COPY storico_prezzi (ticker, {', '.join(PRICE_COLUMNS)}) FROM STDIN") as cp:
+                for r in rows:
+                    cp.write_row([ticker, *(r.get(k) for k in PRICE_COLUMNS)])
+        c.execute("UPDATE companies SET prices_updated_at = now() WHERE ticker = %s", (ticker,))
+
+
 # --- Cambi -------------------------------------------------------------------
 
 def get_fx(pair: str) -> Optional[tuple[float, datetime]]:
@@ -273,12 +344,16 @@ def status() -> dict:
         tables = {t: {"rows": c.execute(f"SELECT COUNT(*) n FROM {t}").fetchone()["n"],
                       "columns": len(_columns[t] - _META_COLUMNS)} for t in STATEMENTS}
         fx = c.execute("SELECT COUNT(*) n FROM fx_rates").fetchone()
+        px = c.execute("SELECT COUNT(*) n, COUNT(DISTINCT ticker) t, MIN(date) d0, MAX(date) d1 "
+                       "FROM storico_prezzi").fetchone()
     iso = lambda d: d.isoformat(timespec="seconds") if d else None
     return {
         "companies": co["n"],
         "financial_years": fin["n"],
         "years_range": [fin["y0"], fin["y1"]] if fin["n"] else None,
         "statements": tables,
+        "prices": {"rows": px["n"], "tickers": px["t"],
+                   "range": [px["d0"].isoformat(), px["d1"].isoformat()] if px["n"] else None},
         "fx_rates": fx["n"],
         "quotes_updated": [iso(co["q_old"]), iso(co["q_new"])],
         "fundamentals_updated": [iso(co["f_old"]), iso(co["f_new"])],

@@ -8,14 +8,15 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from datetime import date
+from typing import Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import data_provider, db
+from . import data_provider, db, views
 from .analysis import Settings, analyze
 from .portfolio import build_portfolio
 from .universes import UNIVERSES
@@ -31,6 +32,15 @@ async def lifespan(_app: FastAPI):
 MAX_TICKERS = 600
 
 app = FastAPI(title="Value Investing Tool", version="0.2.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def _no_stale_frontend(request: Request, call_next):
+    """Il browser deve ricontrollare HTML/JS/CSS a ogni caricamento, così vede subito le modifiche."""
+    response = await call_next(request)
+    if not request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 @app.exception_handler(db.DatabaseError)
@@ -97,6 +107,39 @@ def _screen(req: ScreenIn) -> list[dict]:
     s = req.settings.to_settings()
     with ThreadPoolExecutor(max_workers=6) as ex:
         return list(ex.map(lambda t: _analyze_ticker(t, s, req.refresh), _resolve_tickers(req)))
+
+
+@app.get("/api/companies")
+def companies():
+    """Aziende presenti nel DB (per i selettori dell'interfaccia)."""
+    return views.companies()
+
+
+@app.get("/api/statements/{ticker}")
+def statements(ticker: str, refresh: bool = False):
+    """Bilancio completo (conto economico, stato patrimoniale, cash flow) nella valuta di bilancio."""
+    try:
+        co = data_provider.get_company(ticker, use_cache=not refresh)
+    except data_provider.DataError as e:
+        raise HTTPException(404, str(e))
+    row = db.get_company(co.ticker)
+    return {"ticker": co.ticker, "name": co.name, "currency": row["financial_currency"] or row["currency"],
+            "quote_currency": row["currency"], "updated": data_provider.data_dates(co.ticker)["fundamentals"],
+            **views.statements_view(co.ticker)}
+
+
+@app.get("/api/prices/{ticker}")
+def prices(ticker: str, start: Optional[date] = None, end: Optional[date] = None,
+           interval: Literal["1d", "1wk", "1mo", "1y"] = "1d", refresh: bool = False):
+    """Storico prezzi (OHLC, chiusura rettificata, volume, dividendi, split)."""
+    try:
+        rows = data_provider.get_prices(ticker, start, end, interval, refresh)
+    except data_provider.DataError as e:
+        raise HTTPException(404, str(e))
+    co = db.get_company(ticker.strip().upper()) or {}
+    return {"ticker": ticker.strip().upper(), "currency": co.get("currency"), "interval": interval,
+            "updated": co["prices_updated_at"].isoformat(timespec="seconds") if co.get("prices_updated_at") else None,
+            "prices": rows}
 
 
 @app.get("/api/db/status")

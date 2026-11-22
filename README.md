@@ -13,6 +13,10 @@ Assistente per scegliere azioni da tenere nel medio-lungo periodo secondo i prin
   o una lista personalizzata).
 - **Portafoglio**: dato il capitale, sceglie i titoli migliori e indica quante azioni comprare,
   con tetti per singolo titolo e per settore. Quando le opportunità sono poche, la parte restante resta in liquidità.
+- **Bilancio**: le tre sezioni (conto economico, stato patrimoniale, cash flow) con tutte le voci di
+  Yahoo Finance, valori in milioni nella valuta di bilancio, ricerca per voce.
+- **Storico prezzi**: grafico e tabella dei prezzi dal primo giorno di quotazione, per periodo
+  (1 mese – tutto) e con barre giornaliere, settimanali, mensili o annuali.
 - **Parametri** modificabili: rendimento obiettivo (es. 20%), margine di sicurezza, tasso di sconto, ecc.
 
 ## Avvio
@@ -34,6 +38,7 @@ python -m venv .venv
 ```
 
 Aprire <http://127.0.0.1:8000>.
+Indirizzi diretti: `#analisi/KO`, `#bilancio/KO`, `#prezzi/KO`.
 
 I ticker sono quelli di Yahoo Finance: `KO`, `AAPL`, `ENI.MI` (Milano), `NESN.SW` (Zurigo),
 `ULVR.L` (Londra), `MC.PA` (Parigi), `SAP.DE` (Francoforte).
@@ -47,6 +52,7 @@ non deve interrogare il fornitore a ogni analisi:
 |---|---|
 | Prezzo, capitalizzazione, dividendo | 1 giorno |
 | Bilanci annuali | 30 giorni |
+| Storico prezzi (solo i giorni nuovi) | 1 giorno |
 | Tassi di cambio | 6 ore |
 
 - I bilanci sono divisi in tre tabelle (`conto_economico`, `stato_patrimoniale`, `cash_flow`) e
@@ -56,12 +62,18 @@ non deve interrogare il fornitore a ogni analisi:
 - I bilanci restano nella valuta originale e vengono convertiti alla lettura con il cambio aggiornato.
 - Gli anni già salvati non vengono cancellati: nel tempo lo storico supera i 4–5 anni forniti da Yahoo.
 - Se Yahoo non risponde si usano gli ultimi dati salvati.
+- **Storico prezzi** (`storico_prezzi`): tutta la storia giornaliera disponibile su Yahoo (es. KO dal 1962)
+  con apertura, massimo, minimo, chiusura (rettificata per gli split), chiusura rettificata anche per i
+  dividendi, volume, dividendi staccati e split. Si scaricano solo i giorni nuovi; se Yahoo ricalcola la
+  serie (nuovo dividendo o split) lo storico del titolo viene riscaricato per intero.
+  API: `GET /api/prices/{ticker}?start=2020-01-01&interval=1d|1wk|1mo|1y`.
 - L'opzione "aggiorna" dell'interfaccia (`refresh=true`) forza il riscaricamento completo.
 
 ```powershell
 .venv\Scripts\python -m vit.sync --status             # riepilogo
 .venv\Scripts\python -m vit.sync ftse_mib KO AAPL     # universi e/o ticker
 .venv\Scripts\python -m vit.sync --all --force        # riscarica tutto
+.venv\Scripts\python -m vit.sync sp500 --prices-only   # solo storico prezzi (oppure --no-prices)
 ```
 
 Lo stesso riepilogo è disponibile su `GET /api/db/status`.

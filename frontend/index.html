@@ -17,6 +17,8 @@
   </div>
   <nav class="tabs" role="tablist">
     <button class="tab active" data-tab="analyze">Analizza titolo</button>
+    <button class="tab" data-tab="statements">Bilancio</button>
+    <button class="tab" data-tab="prices">Storico prezzi</button>
     <button class="tab" data-tab="screen">Screener</button>
     <button class="tab" data-tab="portfolio">Portafoglio</button>
     <button class="tab" data-tab="settings">Parametri</button>
@@ -35,6 +37,45 @@
     <div id="analyze-result"></div>
   </section>
 
+  <!-- BILANCIO -->
+  <section id="tab-statements" class="panel">
+    <form id="st-form" class="searchbar">
+      <input id="st-ticker" class="company-input" list="companies-list" placeholder="Azienda: ticker o nome (es. KO, Coca-Cola, ENI.MI)" autocomplete="off" required>
+      <button type="submit" class="primary">Mostra bilancio</button>
+    </form>
+    <div id="st-result"></div>
+  </section>
+
+  <!-- STORICO PREZZI -->
+  <section id="tab-prices" class="panel">
+    <form id="px-form" class="searchbar">
+      <input id="px-ticker" class="company-input" list="companies-list" placeholder="Azienda: ticker o nome (es. KO, Coca-Cola, ENI.MI)" autocomplete="off" required>
+      <button type="submit" class="primary">Mostra storico</button>
+    </form>
+    <div id="px-filters" class="filters" hidden>
+      <div class="seg" role="group" aria-label="Periodo">
+        <button type="button" data-range="1m">1M</button><button type="button" data-range="6m">6M</button>
+        <button type="button" data-range="1y" class="on">1A</button><button type="button" data-range="5y">5A</button>
+        <button type="button" data-range="10y">10A</button><button type="button" data-range="max">Max</button>
+      </div>
+      <label>Barre
+        <select id="px-interval">
+          <option value="auto">automatico</option><option value="1d">giornaliere</option>
+          <option value="1wk">settimanali</option><option value="1mo">mensili</option><option value="1y">annuali</option>
+        </select>
+      </label>
+      <label>Serie
+        <select id="px-series">
+          <option value="close">Chiusura</option>
+          <option value="adj_close">Chiusura rettificata (dividendi)</option>
+        </select>
+      </label>
+      <label class="chk"><input type="checkbox" id="px-log"> scala logaritmica</label>
+    </div>
+    <div id="px-result"></div>
+  </section>
+  <datalist id="companies-list"></datalist>
+
   <!-- SCREENER -->
   <section id="tab-screen" class="panel">
     <form id="screen-form" class="card form-grid">
@@ -46,7 +87,7 @@
       </label>
       <button type="submit" class="primary">Avvia screening</button>
     </form>
-    <p class="hint">La prima esecuzione scarica i dati di ogni titolo (circa 1–3 minuti per 60 titoli); poi restano in cache per 24 ore.</p>
+    <p class="hint">I dati sono letti dalla base dati; i titoli nuovi o con dati scaduti vengono scaricati da Yahoo Finance (qualche secondo per titolo).</p>
     <div id="screen-result"></div>
   </section>
 
