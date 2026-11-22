@@ -1,0 +1,285 @@
+"""Base dati PostgreSQL con i dati scaricati dal fornitore.
+
+Tabelle:
+- `companies`          anagrafica + quotazione (prezzo, capitalizzazione, azioni, dividendo)
+- `conto_economico`    \
+- `stato_patrimoniale`  > bilanci annuali completi: tutte le voci di Yahoo Finance, una riga per
+- `cash_flow`          /  (ticker, anno), nella valuta di bilancio (`companies.financial_currency`)
+- `fx_rates`           tassi di cambio
+- `schema_info`        versione dello schema (per le migrazioni)
+
+I bilanci sono una copia fedele del fornitore: nomi delle voci di Yahoo in snake_case
+(`TotalRevenue` -> `total_revenue`) e segni originali (le uscite di cassa sono negative).
+Le voci usate dall'analisi vengono ricavate in lettura da `data_provider`.
+
+Quotazioni e bilanci hanno date di aggiornamento separate, così un prezzo scaduto
+non obbliga a riscaricare i bilanci. Gli anni già salvati non vengono cancellati:
+lo storico si allunga nel tempo oltre i 4-5 anni forniti da Yahoo.
+
+Connessione: variabile d'ambiente `DATABASE_URL` (anche da file `.env`), es.
+    postgresql://vit:password@localhost:5432/vit
+"""
+from __future__ import annotations
+
+import os
+import re
+import threading
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+from . import statement_fields
+
+SCHEMA_VERSION = 2
+MAX_IDENTIFIER = 63  # limite di PostgreSQL per i nomi di colonna
+
+
+def column_name(key: str) -> str:
+    """Chiave Yahoo -> nome di colonna: `NetPPEPurchaseAndSale` -> `net_ppe_purchase_and_sale`."""
+    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", key).lower()
+    name = re.sub(r"[^a-z0-9_]", "_", name).strip("_")
+    return name[:MAX_IDENTIFIER].rstrip("_")
+
+
+# Sezioni del bilancio: tabella -> colonne (dal catalogo Yahoo)
+STATEMENTS: dict[str, list[str]] = {
+    "conto_economico": [column_name(k) for k in statement_fields.CONTO_ECONOMICO],
+    "stato_patrimoniale": [column_name(k) for k in statement_fields.STATO_PATRIMONIALE],
+    "cash_flow": [column_name(k) for k in statement_fields.CASH_FLOW],
+}
+for _t, _cols in STATEMENTS.items():
+    assert len(_cols) == len(set(_cols)), f"nomi di colonna duplicati in {_t}"
+
+QUOTE_FIELDS = ["name", "sector", "industry", "country", "currency", "financial_currency",
+                "price", "market_cap", "shares_outstanding", "dividend_per_share"]
+_META_COLUMNS = {"ticker", "year", "updated_at"}
+
+BASE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS schema_info (
+    id      INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    version INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS companies (
+    ticker                  TEXT PRIMARY KEY,
+    name                    TEXT,
+    sector                  TEXT,
+    industry                TEXT,
+    country                 TEXT,
+    currency                TEXT,
+    financial_currency      TEXT,
+    price                   DOUBLE PRECISION,
+    market_cap              DOUBLE PRECISION,
+    shares_outstanding      DOUBLE PRECISION,
+    dividend_per_share      DOUBLE PRECISION,
+    quote_updated_at        TIMESTAMPTZ,
+    fundamentals_updated_at TIMESTAMPTZ
+);
+CREATE TABLE IF NOT EXISTS fx_rates (
+    pair       TEXT PRIMARY KEY,
+    rate       DOUBLE PRECISION NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"""
+
+STATEMENT_TABLE = """
+CREATE TABLE IF NOT EXISTS {table} (
+    ticker     TEXT NOT NULL REFERENCES companies(ticker) ON DELETE CASCADE,
+    year       INTEGER NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (ticker, year)
+)
+"""
+
+ROOT = Path(__file__).resolve().parent.parent
+_pool = None
+_pool_lock = threading.Lock()
+_ddl_lock = threading.Lock()
+_columns: dict[str, set[str]] = {}  # colonne esistenti per tabella di bilancio
+
+
+class DatabaseError(Exception):
+    pass
+
+
+def database_url() -> str:
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(ROOT / ".env")
+    except ImportError:
+        pass
+    url = os.environ.get("DATABASE_URL")
+    if not url:
+        raise DatabaseError("DATABASE_URL non impostata: creare il file .env (vedi .env.example)")
+    return url
+
+
+def _get_pool():
+    global _pool
+    if _pool is None:
+        with _pool_lock:
+            if _pool is None:
+                from psycopg.rows import dict_row
+                from psycopg_pool import ConnectionPool
+
+                pool = ConnectionPool(database_url(), min_size=1, max_size=10, open=False,
+                                      kwargs={"row_factory": dict_row, "autocommit": False})
+                try:
+                    pool.open(wait=True, timeout=10)
+                except Exception as e:
+                    pool.close()
+                    raise DatabaseError(f"Connessione a PostgreSQL non riuscita: {e}") from e
+                with pool.connection() as c:
+                    _init_schema(c)
+                _pool = pool
+    return _pool
+
+
+def _init_schema(c) -> None:
+    c.execute(BASE_SCHEMA)
+    row = c.execute("SELECT version FROM schema_info").fetchone()
+    version = row["version"] if row else 0
+    if version < 2:
+        # v0 -> v2: le vecchie tabelle con le sole voci essenziali vengono sostituite da quelle
+        # complete; azzerando la data dei bilanci, vengono riscaricati al primo utilizzo.
+        c.execute("DROP TABLE IF EXISTS financials, conto_economico, stato_patrimoniale, cash_flow")
+        c.execute("UPDATE companies SET fundamentals_updated_at = NULL")
+    for table, cols in STATEMENTS.items():
+        c.execute(STATEMENT_TABLE.format(table=table))
+        _columns[table] = _existing_columns(c, table)
+        _add_columns(c, table, cols)
+    c.execute("INSERT INTO schema_info (id, version) VALUES (1, %s) "
+              "ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version", (SCHEMA_VERSION,))
+
+
+def _existing_columns(c, table: str) -> set[str]:
+    rows = c.execute("SELECT column_name FROM information_schema.columns "
+                     "WHERE table_schema = current_schema() AND table_name = %s", (table,)).fetchall()
+    return {r["column_name"] for r in rows}
+
+
+def _add_columns(c, table: str, cols) -> None:
+    """Aggiunge le colonne mancanti (voci di bilancio nuove)."""
+    from psycopg import sql
+
+    missing = [col for col in dict.fromkeys(cols) if col not in _columns[table]]
+    if not missing:
+        return
+    c.execute(sql.SQL("ALTER TABLE {} ").format(sql.Identifier(table)) + sql.SQL(", ").join(
+        sql.SQL("ADD COLUMN IF NOT EXISTS {} DOUBLE PRECISION").format(sql.Identifier(col)) for col in missing))
+    _columns[table].update(missing)
+
+
+def close() -> None:
+    global _pool
+    with _pool_lock:
+        if _pool is not None:
+            _pool.close()
+            _pool = None
+
+
+def _conn():
+    return _get_pool().connection()  # context manager: commit/rollback automatico
+
+
+# --- Aziende -----------------------------------------------------------------
+
+def get_company(ticker: str) -> Optional[dict]:
+    with _conn() as c:
+        return c.execute("SELECT * FROM companies WHERE ticker = %s", (ticker,)).fetchone()
+
+
+def get_statements(ticker: str) -> dict[str, dict[int, dict[str, float]]]:
+    """Bilanci salvati: {tabella: {anno: {voce: valore}}} (solo voci valorizzate)."""
+    from psycopg import sql
+
+    out: dict[str, dict[int, dict[str, float]]] = {}
+    with _conn() as c:
+        for table in STATEMENTS:
+            rows = c.execute(sql.SQL("SELECT * FROM {} WHERE ticker = %s ORDER BY year").format(
+                sql.Identifier(table)), (ticker,)).fetchall()
+            out[table] = {r["year"]: {k: v for k, v in r.items() if k not in _META_COLUMNS and v is not None}
+                          for r in rows}
+    return out
+
+
+def save_company(ticker: str, quote: dict,
+                 statements: Optional[dict[str, dict[int, dict[str, float]]]] = None) -> None:
+    """Salva la quotazione e, se passati, i bilanci.
+
+    `statements` = {tabella: {anno: {voce: valore}}}. Ogni anno ricevuto sostituisce
+    interamente quello salvato; gli anni non ricevuti restano nel DB.
+    """
+    from psycopg import sql
+
+    cols = ["ticker", *QUOTE_FIELDS]
+    vals = [ticker, *(quote.get(k) for k in QUOTE_FIELDS)]
+    ts_cols = ["quote_updated_at"] + (["fundamentals_updated_at"] if statements is not None else [])
+    insert_cols = ", ".join(cols + ts_cols)
+    placeholders = ", ".join(["%s"] * len(cols) + ["now()"] * len(ts_cols))
+    updates = ", ".join(f"{k} = EXCLUDED.{k}" for k in cols[1:] + ts_cols)
+    with _conn() as c:
+        c.execute(f"INSERT INTO companies ({insert_cols}) VALUES ({placeholders}) "
+                  f"ON CONFLICT (ticker) DO UPDATE SET {updates}", vals)
+        for table, years in (statements or {}).items():
+            if table not in STATEMENTS:
+                raise ValueError(f"Tabella di bilancio sconosciuta: {table}")
+            years = {y: v for y, v in years.items() if v}
+            if not years:
+                continue
+            new_cols = {col for v in years.values() for col in v}
+            if new_cols - _columns[table]:
+                with _ddl_lock:
+                    _add_columns(c, table, sorted(new_cols))
+            tid = sql.Identifier(table)
+            c.execute(sql.SQL("DELETE FROM {} WHERE ticker = %s AND year = ANY(%s)").format(tid),
+                      (ticker, list(years)))
+            for year, values in sorted(years.items()):
+                names = ["ticker", "year", *values]
+                c.execute(sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
+                    tid, sql.SQL(", ").join(map(sql.Identifier, names)),
+                    sql.SQL(", ").join(sql.Placeholder() * len(names))), [ticker, year, *values.values()])
+
+
+def delete_company(ticker: str) -> None:
+    with _conn() as c:
+        c.execute("DELETE FROM companies WHERE ticker = %s", (ticker,))
+
+
+# --- Cambi -------------------------------------------------------------------
+
+def get_fx(pair: str) -> Optional[tuple[float, datetime]]:
+    """(tasso, data di aggiornamento) oppure None."""
+    with _conn() as c:
+        row = c.execute("SELECT rate, updated_at FROM fx_rates WHERE pair = %s", (pair,)).fetchone()
+    return (row["rate"], row["updated_at"]) if row else None
+
+
+def save_fx(pair: str, rate: float) -> None:
+    with _conn() as c:
+        c.execute("INSERT INTO fx_rates (pair, rate, updated_at) VALUES (%s, %s, now()) "
+                  "ON CONFLICT (pair) DO UPDATE SET rate = EXCLUDED.rate, updated_at = now()", (pair, rate))
+
+
+# --- Riepilogo ---------------------------------------------------------------
+
+def status() -> dict:
+    with _conn() as c:
+        co = c.execute("SELECT COUNT(*) n, MIN(quote_updated_at) q_old, MAX(quote_updated_at) q_new, "
+                       "MIN(fundamentals_updated_at) f_old, MAX(fundamentals_updated_at) f_new "
+                       "FROM companies").fetchone()
+        fin = c.execute("SELECT COUNT(*) n, MIN(year) y0, MAX(year) y1 FROM ("
+                        + " UNION ".join(f"SELECT ticker, year FROM {t}" for t in STATEMENTS) + ") y").fetchone()
+        tables = {t: {"rows": c.execute(f"SELECT COUNT(*) n FROM {t}").fetchone()["n"],
+                      "columns": len(_columns[t] - _META_COLUMNS)} for t in STATEMENTS}
+        fx = c.execute("SELECT COUNT(*) n FROM fx_rates").fetchone()
+    iso = lambda d: d.isoformat(timespec="seconds") if d else None
+    return {
+        "companies": co["n"],
+        "financial_years": fin["n"],
+        "years_range": [fin["y0"], fin["y1"]] if fin["n"] else None,
+        "statements": tables,
+        "fx_rates": fx["n"],
+        "quotes_updated": [iso(co["q_old"]), iso(co["q_new"])],
+        "fundamentals_updated": [iso(co["f_old"]), iso(co["f_new"])],
+    }

@@ -1,4 +1,6 @@
 """Liste predefinite di titoli da analizzare (ticker Yahoo Finance)."""
+from .sp500_tickers import TICKERS as SP500_TICKERS
+from .sp500_tickers import UPDATED as SP500_UPDATED
 
 UNIVERSES = {
     "usa_quality": {
@@ -10,6 +12,10 @@ UNIVERSES = {
             "GIS", "HSY", "TGT", "AZO", "ORLY", "MCO", "SPGI", "MSCI", "CTAS", "FAST", "VRSK", "AXP", "JPM",
             "BAC", "OXY", "CVX", "KR", "DPZ", "ROL",
         ],
+    },
+    "sp500": {
+        "name": f"USA – S&P 500 completo ({len(SP500_TICKERS)} titoli, lista del {SP500_UPDATED})",
+        "tickers": SP500_TICKERS,
     },
     "ftse_mib": {
         "name": "Italia – FTSE MIB",

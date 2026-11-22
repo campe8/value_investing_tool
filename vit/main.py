@@ -6,19 +6,36 @@ Poi aprire http://127.0.0.1:8000
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import data_provider
+from . import data_provider, db
 from .analysis import Settings, analyze
 from .portfolio import build_portfolio
 from .universes import UNIVERSES
 
-app = FastAPI(title="Value Investing Tool", version="0.1.0")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    yield
+    db.close()
+
+
+MAX_TICKERS = 600
+
+app = FastAPI(title="Value Investing Tool", version="0.2.0", lifespan=lifespan)
+
+
+@app.exception_handler(db.DatabaseError)
+def _db_error(_req: Request, e: db.DatabaseError):
+    return JSONResponse(status_code=503, content={"detail": f"Base dati non disponibile: {e}"})
 
 
 class SettingsIn(BaseModel):
@@ -53,9 +70,11 @@ class PortfolioIn(ScreenIn):
 def _analyze_ticker(ticker: str, s: Settings, refresh: bool = False) -> dict:
     try:
         co = data_provider.get_company(ticker, use_cache=not refresh)
-        return analyze(co, s)
+        return analyze(co, s) | {"data_updated": data_provider.data_dates(co.ticker)}
     except data_provider.DataError as e:
         return {"ticker": ticker.upper(), "error": str(e)}
+    except db.DatabaseError:
+        raise  # problema generale, non del singolo titolo
     except Exception as e:  # un titolo problematico non deve bloccare lo screening
         return {"ticker": ticker.upper(), "error": f"Errore inatteso: {e}"}
 
@@ -69,8 +88,8 @@ def _resolve_tickers(req: ScreenIn) -> list[str]:
     tickers = list(dict.fromkeys(tickers))
     if not tickers:
         raise HTTPException(400, "Specificare un universo o una lista di ticker")
-    if len(tickers) > 150:
-        raise HTTPException(400, "Massimo 150 titoli per volta")
+    if len(tickers) > MAX_TICKERS:
+        raise HTTPException(400, f"Massimo {MAX_TICKERS} titoli per volta")
     return tickers
 
 
@@ -78,6 +97,11 @@ def _screen(req: ScreenIn) -> list[dict]:
     s = req.settings.to_settings()
     with ThreadPoolExecutor(max_workers=6) as ex:
         return list(ex.map(lambda t: _analyze_ticker(t, s, req.refresh), _resolve_tickers(req)))
+
+
+@app.get("/api/db/status")
+def db_status():
+    return db.status()
 
 
 @app.get("/api/universes")
