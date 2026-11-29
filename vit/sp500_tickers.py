@@ -1,6 +1,6 @@
-"""Componenti dell'S&P 500 – generato da `python -m vit.sp500` il 2026-11-22."""
+"""Componenti dell'S&P 500 – generato da `python -m vit.sp500` il 2026-11-28."""
 
-UPDATED = "2026-11-22"
+UPDATED = "2026-11-28"
 
 TICKERS = [
     "A", "AAPL", "ABBV", "ABNB", "ABT", "ACGL", "ACN", "ADBE", "ADI", "ADM", "ADP", "ADSK",

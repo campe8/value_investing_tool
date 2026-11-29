@@ -97,4 +97,4 @@ def statements_view(ticker: str, source: str = "yahoo") -> dict:
 def companies() -> list[dict]:
     with db._conn() as c:
         return c.execute("SELECT ticker, name, sector, currency, financial_currency FROM companies "
-                         "ORDER BY ticker").fetchall()
+                         "WHERE NOT historical_only ORDER BY ticker").fetchall()

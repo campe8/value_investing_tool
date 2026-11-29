@@ -11,13 +11,13 @@ Assistente per scegliere azioni da tenere nel medio-lungo periodo secondo i prin
   `COMPRA` / `OSSERVA` / `VALUE SPECULATIVO` / `EVITA`.
 - **Screener**: analizza in blocco un universo di titoli (S&P 500 completo, USA qualità, FTSE MIB, Europa
   o una lista personalizzata).
-- **Portafoglio**: dato il capitale, sceglie i titoli migliori e indica quante azioni comprare,
-  con tetti per singolo titolo e per settore. Quando le opportunità sono poche, la parte restante resta in liquidità.
-- **Bilancio**: le tre sezioni (conto economico, stato patrimoniale, cash flow) con tutte le voci di
-  Yahoo Finance, valori in milioni nella valuta di bilancio, ricerca per voce.
+- **Bilancio**: le tre sezioni (conto economico, stato patrimoniale, cash flow): storico completo dalla SEC
+  per le società USA, oppure tutte le voci di Yahoo Finance degli ultimi anni; valori in milioni.
 - **Storico prezzi**: grafico e tabella dei prezzi dal primo giorno di quotazione, per periodo
   (1 mese – tutto) e con barre giornaliere, settimanali, mensili o annuali.
-- **Parametri** modificabili: rendimento obiettivo (es. 20%), margine di sicurezza, tasso di sconto, ecc.
+- **Strategie**: si definiscono strategie di scelta dei titoli (tipo, parametri, limiti del portafoglio,
+  periodi T1 dei bilanci e T2 di test) e se ne esegue il backtest sul passato, con giudizio sul
+  rendimento annuo, confronto con l'S&P 500, finestre di test e titoli trimestre per trimestre.
 
 ## Avvio
 
@@ -95,13 +95,23 @@ I bilanci storici (15+ anni, con data di deposito) vengono dalla SEC (EDGAR), so
 USA. La SEC chiede di identificarsi: impostare `SEC_USER_AGENT` (nome ed email) nel file `.env`.
 
 ```powershell
+.venv\Scripts\python -m vit.sp500                                      # composizione storica dell'S&P 500
+.venv\Scripts\python -m vit.sp500 --usciti                             # dati delle aziende uscite dall'indice
 .venv\Scripts\python -m vit.sec sp500                                  # scarica i bilanci SEC
 .venv\Scripts\python -m vit.backtest --start 2012-01-01 --t1 5 --t2 3   # backtest
 .venv\Scripts\python -m vit.backtest --param target_return=0.12 --param max_positions=15
 ```
 
-Limite importante: l'universo è l'S&P 500 **di oggi** (distorsione da sopravvivenza). Il confronto
-corretto è con l'"universo a pesi uguali", che ha lo stesso vantaggio.
+**Distorsione da sopravvivenza.** L'universo predefinito (`sp500_storico`) usa a ogni trimestre solo
+le aziende che erano nell'S&P 500 in quel momento, ricostruite dallo storico delle modifiche di
+Wikipedia, comprese quelle poi uscite. Delle aziende uscite dal 2010 ne sono disponibili circa un terzo
+(le altre, soprattutto acquisite o fallite, non hanno più prezzi su Yahoo): ogni backtest riporta la
+copertura media. Testare sulla lista di oggi (`--universe sp500`) gonfiava i risultati di circa
+4,5 punti l'anno. Il riferimento corretto è lo SPY, che è l'indice reale.
+
+**Velocità.** Fotografie delle aziende e rendimenti trimestrali sono salvati in `.cache/backtest/`
+(si rigenerano quando cambiano i dati); `backtest.run_many` prova più combinazioni di parametri in
+parallelo (circa 30 al minuto su 8 core).
 
 ## Test
 
@@ -121,17 +131,17 @@ I test di integrazione su PostgreSQL partono solo se è impostata `TEST_DATABASE
 | `vit/statement_fields.py` | Catalogo delle voci di bilancio di Yahoo Finance |
 | `vit/sync.py` | Comando per popolare/aggiornare il DB |
 | `vit/analysis.py` | Metriche, checklist Graham/Buffett/Munger, DCF, rendimento atteso, punteggi, giudizio |
-| `vit/portfolio.py` | Selezione e pesatura del portafoglio |
+| `vit/portfolio.py` | Ordinamento dei titoli per rendimento atteso × qualità |
 | `vit/universes.py` | Liste di titoli predefinite |
 | `vit/sec.py` | Bilanci storici dalla SEC (EDGAR) con data di deposito |
 | `vit/history.py` | Azienda come appariva a una data passata (point-in-time) |
 | `vit/strategies.py` | Strategie di scelta dei titoli, parametrizzate |
 | `vit/backtest.py` | Backtest con ribilanciamento trimestrale e finestre di test |
-| `vit/sp500.py` | Aggiorna la lista dell'S&P 500 da Wikipedia (`python -m vit.sp500`), salvata in `vit/sp500_tickers.py` |
+| `vit/sp500.py` | Lista attuale e composizione storica dell'S&P 500 (Wikipedia), aziende uscite dall'indice |
 | `vit/main.py` | API REST (FastAPI) e servizio dell'interfaccia |
 | `frontend/` | Interfaccia web (HTML/CSS/JS, nessuna build) |
 
-Le API (`/api/analyze/{ticker}`, `/api/screen`, `/api/portfolio`) sono pensate per essere
+Le API (`/api/analyze/{ticker}`, `/api/screen`, `/api/strategies`, ...) sono pensate per essere
 riutilizzate dalla futura app mobile.
 
 ## Limiti noti

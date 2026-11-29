@@ -31,7 +31,7 @@ from typing import Optional
 
 from . import statement_fields
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 MAX_IDENTIFIER = 63  # limite di PostgreSQL per i nomi di colonna
 
 
@@ -112,6 +112,48 @@ CREATE TABLE IF NOT EXISTS fatti_sec (
     fp         TEXT
 );
 CREATE INDEX IF NOT EXISTS fatti_sec_ticker_tag ON fatti_sec (ticker, tag);
+-- Strategie definite dall'utente (scheda "Strategie")
+CREATE TABLE IF NOT EXISTS strategie (
+    id          SERIAL PRIMARY KEY,
+    name        TEXT NOT NULL,
+    type        TEXT NOT NULL,          -- tipo di strategia (vit/strategies.py)
+    params      JSONB NOT NULL,         -- parametri del tipo di strategia
+    limits      JSONB NOT NULL,         -- limiti del portafoglio
+    t1_years    REAL NOT NULL,          -- anni di bilanci analizzati: [x - T1, x]
+    t2_years    REAL NOT NULL,          -- anni di test sui prezzi: [x, x + T2]
+    start_date  DATE NOT NULL,          -- periodo del backtest
+    end_date    DATE,                   -- NULL = fino a oggi
+    cost        REAL NOT NULL DEFAULT 0.001,
+    notes       TEXT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Aziende presenti solo per i backtest (es. uscite dall'S&P 500): non compaiono nell'interfaccia
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS historical_only BOOLEAN NOT NULL DEFAULT false;
+-- Composizione storica dell'S&P 500 (fonte: Wikipedia)
+CREATE TABLE IF NOT EXISTS sp500_componenti (
+    ticker     TEXT PRIMARY KEY,
+    name       TEXT,
+    date_added DATE
+);
+CREATE TABLE IF NOT EXISTS sp500_modifiche (
+    id             SERIAL PRIMARY KEY,
+    date           DATE NOT NULL,
+    added          TEXT,
+    added_name     TEXT,
+    removed        TEXT,
+    removed_name   TEXT,
+    reason         TEXT
+);
+-- Esito dell'importazione delle aziende uscite dall'indice
+CREATE TABLE IF NOT EXISTS sp500_usciti (
+    ticker     TEXT PRIMARY KEY,
+    name       TEXT,
+    removed_on DATE,
+    status     TEXT NOT NULL,   -- ok / no_prezzi / no_sec / nome_diverso / ticker_occupato
+    note       TEXT,
+    checked_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS backtest_runs (
     id          SERIAL PRIMARY KEY,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -122,6 +164,7 @@ CREATE TABLE IF NOT EXISTS backtest_runs (
     metrics     JSONB NOT NULL,    -- rendimento annuo, giudizio, confronto, ...
     quarters    JSONB NOT NULL     -- dettaglio per trimestre (titoli scelti, rendimenti)
 );
+ALTER TABLE backtest_runs ADD COLUMN IF NOT EXISTS strategy_ref INTEGER REFERENCES strategie(id) ON DELETE CASCADE;
 """
 
 PRICE_COLUMNS = ["date", "open", "high", "low", "close", "adj_close", "volume", "dividend", "split"]
@@ -425,14 +468,67 @@ def get_sec_facts(ticker: str, tags: Optional[list[str]] = None) -> list[dict]:
 # --- Backtest ----------------------------------------------------------------
 
 def save_backtest(strategy: str, params: dict, universe: Optional[str], config: dict, metrics: dict,
-                  quarters: list) -> int:
+                  quarters: list, strategy_ref: Optional[int] = None) -> int:
     from psycopg.types.json import Jsonb
 
     with _conn() as c:
-        return c.execute("INSERT INTO backtest_runs (strategy, params, universe, config, metrics, quarters) "
-                         "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
-                         (strategy, Jsonb(params), universe, Jsonb(config), Jsonb(metrics), Jsonb(quarters))
-                         ).fetchone()["id"]
+        return c.execute("INSERT INTO backtest_runs (strategy, params, universe, config, metrics, quarters, "
+                         "strategy_ref) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                         (strategy, Jsonb(params), universe, Jsonb(config), Jsonb(metrics), Jsonb(quarters),
+                          strategy_ref)).fetchone()["id"]
+
+
+# --- Strategie salvate -------------------------------------------------------
+
+STRATEGY_FIELDS = ["name", "type", "params", "limits", "t1_years", "t2_years", "start_date", "end_date", "cost",
+                   "notes"]
+
+
+def list_strategies() -> list[dict]:
+    """Strategie con il riepilogo dell'ultimo backtest."""
+    with _conn() as c:
+        return c.execute("""
+            SELECT s.*, r.id AS last_run_id, r.created_at AS last_run_at,
+                   (r.metrics->>'annual_return')::float AS last_annual_return, r.metrics->>'rating' AS last_rating,
+                   (r.metrics->>'benchmark_annual_return')::float AS last_benchmark,
+                   (r.metrics->'windows'->>'median')::float AS last_window_median
+            FROM strategie s
+            LEFT JOIN LATERAL (SELECT * FROM backtest_runs b WHERE b.strategy_ref = s.id
+                               ORDER BY b.id DESC LIMIT 1) r ON true
+            ORDER BY s.updated_at DESC""").fetchall()
+
+
+def get_strategy(sid: int) -> Optional[dict]:
+    with _conn() as c:
+        return c.execute("SELECT * FROM strategie WHERE id = %s", (sid,)).fetchone()
+
+
+def save_strategy(data: dict, sid: Optional[int] = None) -> int:
+    """Crea (sid None) o aggiorna una strategia. KeyError se `sid` non esiste."""
+    from psycopg.types.json import Jsonb
+
+    vals = [Jsonb(data[k]) if k in ("params", "limits") else data.get(k) for k in STRATEGY_FIELDS]
+    with _conn() as c:
+        if sid is None:
+            return c.execute(f"INSERT INTO strategie ({', '.join(STRATEGY_FIELDS)}) VALUES "
+                             f"({', '.join(['%s'] * len(STRATEGY_FIELDS))}) RETURNING id", vals).fetchone()["id"]
+        sets = ", ".join(f"{k} = %s" for k in STRATEGY_FIELDS)
+        row = c.execute(f"UPDATE strategie SET {sets}, updated_at = now() WHERE id = %s RETURNING id",
+                        [*vals, sid]).fetchone()
+        if row is None:
+            raise KeyError(sid)
+        return sid
+
+
+def delete_strategy(sid: int) -> bool:
+    with _conn() as c:
+        return c.execute("DELETE FROM strategie WHERE id = %s RETURNING id", (sid,)).fetchone() is not None
+
+
+def latest_backtest(sid: int) -> Optional[dict]:
+    with _conn() as c:
+        return c.execute("SELECT * FROM backtest_runs WHERE strategy_ref = %s ORDER BY id DESC LIMIT 1",
+                         (sid,)).fetchone()
 
 
 # --- Cambi -------------------------------------------------------------------

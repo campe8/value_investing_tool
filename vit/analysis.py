@@ -132,21 +132,31 @@ def dcf_value(base: float, growth: float, s: Settings) -> float:
     return pv + terminal / (1 + r) ** len(flows)
 
 
+def _present_value(flows: list[float], exit_value: float, rate: float) -> float:
+    pv, disc = 0.0, 1.0
+    k = 1 / (1 + rate)
+    for cf in flows:
+        disc *= k
+        pv += cf * disc
+    return pv + exit_value * disc
+
+
 def price_for_return(base: float, growth: float, rate: float, s: Settings) -> float:
     """Prezzo massimo da pagare oggi per ottenere il rendimento `rate` (uscita al multiplo ipotizzato)."""
     flows = project_cash_flows(base, growth, s)
-    pv = sum(cf / (1 + rate) ** t for t, cf in enumerate(flows, 1))
-    return pv + flows[-1] * s.exit_multiple / (1 + rate) ** len(flows)
+    return _present_value(flows, flows[-1] * s.exit_multiple, rate)
 
 
 def expected_return(price: float, base: float, growth: float, s: Settings) -> Optional[float]:
     """Rendimento annuo atteso (IRR): compro a `price`, incasso gli owner earnings, rivendo al multiplo di uscita."""
     if price <= 0 or base <= 0:
         return None
+    flows = project_cash_flows(base, growth, s)  # non dipendono dal tasso: calcolati una volta
+    exit_value = flows[-1] * s.exit_multiple
     lo, hi = -0.9, 2.0
-    for _ in range(100):
+    while hi - lo > 1e-9:
         mid = (lo + hi) / 2
-        if price_for_return(base, growth, mid, s) > price:
+        if _present_value(flows, exit_value, mid) > price:
             lo = mid
         else:
             hi = mid

@@ -6,7 +6,7 @@ import pytest
 from vit import backtest, history
 from vit.history import TickerHistory, _Versions
 from vit.models import CompanyData
-from vit.strategies import Param, Strategy, equal_weights
+from vit.strategies import Limits, Strategy, equal_weights, let_run, score_weights
 
 
 def versions(*pairs):
@@ -89,25 +89,20 @@ def test_equal_weights_keep_cash_when_few():
     assert equal_weights(["A", "B", "C", "D", "E", "F"], 0.2) == pytest.approx({t: 1 / 6 for t in "ABCDEF"})
 
 
-class FakeUniverse:
-    def __init__(self):
-        self.cfg = backtest.Config(start=date(2020, 1, 1), end=date(2021, 1, 1), t2_years=0.5, cost=0.01)
-        self.dates = backtest.quarter_dates(self.cfg.start, self.cfg.end)
-        self.rets = {"A": 0.10, "B": -0.05}
-
-    def snapshots(self, d):
-        return [CompanyData(ticker=t, name=t, currency="USD", price=1, shares_outstanding=1) for t in self.rets]
-
-    def total_return(self, t, d0, d1):
-        return self.rets[t]
-
-    def bench_return(self, d0, d1):
-        return 0.02
+def fake_dataset():
+    cfg = backtest.Config(start=date(2020, 1, 1), end=date(2021, 1, 1), t2_years=0.5, cost=0.01)
+    dates = backtest.quarter_dates(cfg.start, cfg.end)
+    snaps = [CompanyData(ticker=t, name=t, currency="USD", price=1, shares_outstanding=1) for t in "AB"]
+    ds = backtest.Dataset(name="test", start=cfg.start, end=cfg.end, t1_years=5, benchmark="SPY", dates=dates,
+                          snapshots={d: snaps for d in dates}, returns={d: {"A": 0.10, "B": -0.05} for d in dates},
+                          bench={d: 0.02 for d in dates}, members={d: 4 for d in dates})
+    return ds, cfg
 
 
 def test_simulate_quarterly_rebalance_costs_and_windows():
-    only_a = Strategy("x", "x", "", [Param("w", "", 0.5, 0, 1, 0.1)], lambda cos, p: {"A": p["w"]})
-    res = backtest.simulate(only_a, {"w": 0.5}, FakeUniverse())
+    only_a = Strategy("x", "x", "", [], lambda cos, p: [("A", 1.0)])
+    ds, cfg = fake_dataset()
+    res = backtest.simulate(only_a, {}, ds, cfg, Limits(max_weight=0.5))
     q = res["quarters"]
     assert len(q) == 4
     assert q[0]["return"] == pytest.approx(0.5 * 0.10 - 0.5 * 0.01)  # primo acquisto: costo sul 50% comprato
@@ -115,4 +110,67 @@ def test_simulate_quarterly_rebalance_costs_and_windows():
     assert q[1]["turnover"] < 0.05  # solo il ribilanciamento della deriva dei prezzi
     m = res["metrics"]
     assert m["windows"]["count"] == 3 and m["windows"]["beat_benchmark_pct"] == 1.0
-    assert m["avg_invested"] == 0.5
+    assert m["avg_invested"] == 0.5 and m["coverage"] == 0.5  # 2 titoli valutabili su 4 componenti
+
+
+def test_metrics_recomputed_for_other_t2():
+    ds, cfg = fake_dataset()
+    res = backtest.simulate(Strategy("x", "x", "", [], lambda cos, p: [("A", 1.0)]), {}, ds, cfg, Limits(max_weight=1))
+    assert backtest.metrics(res["quarters"], 1.0)["windows"]["count"] == 1
+
+
+def test_names_match():
+    from vit.sp500 import names_match
+    assert names_match("Abercrombie & Fitch", "ABERCROMBIE & FITCH CO /DE/")
+    assert names_match("Alcoa", "Alcoa Corp")
+    assert not names_match("Anadarko Petroleum", "APOLLO GLOBAL MANAGEMENT")
+
+
+def test_limits_filters_and_sector_cap():
+    def co(t, sector, cap):
+        return CompanyData(ticker=t, name=t, currency="USD", price=1, shares_outstanding=1, market_cap=cap * 1e9,
+                           sector=sector)
+    cos = [co("A", "Energy", 50), co("B", "Technology", 50), co("C", "Technology", 50), co("D", "Technology", 1),
+           co("E", "Utilities", 50)]
+    s = Strategy("x", "x", "", [], lambda pool, p: [(c.ticker, 1.0) for c in pool])  # ordine di arrivo
+    lim = Limits(max_positions=3, max_weight=0.5, max_per_sector=1, min_market_cap=10, exclude_sectors=["Energy"])
+    assert s.select(cos, {}, lim) == {"B": 0.5, "E": 0.5}  # A escluso (settore), C (tetto settore), D (capitalizzazione)
+    assert set(s.select(cos, {}, Limits(max_positions=2))) == {"A", "B"}
+
+
+def test_limits_from_dict_sanitizes():
+    lim = Limits.from_dict({"max_positions": "12", "max_weight": 5, "exclude_sectors": ["Energy", "Pippo"], "x": 1})
+    assert (lim.max_positions, lim.max_weight, lim.exclude_sectors) == (12, 1.0, ["Energy"])
+
+
+def test_score_weights_proportional_with_cap():
+    assert score_weights({"A": 3.0, "B": 1.0}, 0.6) == pytest.approx({"A": 0.6, "B": 0.4})  # eccesso di A va a B
+    assert score_weights({"A": 3.0, "B": 1.0}, 0.2) == pytest.approx({"A": 0.2, "B": 0.2})  # pochi titoli: liquidità
+    assert score_weights({"A": 2.0, "B": 1.0, "C": 1.0}, 1.0) == pytest.approx({"A": 0.5, "B": 0.25, "C": 0.25})
+    assert score_weights({"A": 0.0, "B": 1.0}, 0.5) == {"A": 0.5, "B": 0.5}  # punteggi non validi: pesi uguali
+
+
+def test_let_run_keeps_holdings_and_funds_new_entries_with_cash():
+    target = {"A": 0.25, "B": 0.25, "C": 0.25, "D": 0.25}
+    w = let_run(target, {"A": 0.40, "B": 0.30, "X": 0.30})  # X esce, A e B restano al peso raggiunto
+    assert w == pytest.approx({"A": 0.40, "B": 0.30, "C": 0.15, "D": 0.15})
+    assert let_run({"A": 0.5}, {}) == {"A": 0.5}
+
+
+def test_simulate_let_run_avoids_trading_held_positions():
+    ds, cfg = fake_dataset()
+    both = Strategy("x", "x", "", [], lambda cos, p: [("A", 2.0), ("B", 1.0)])
+    full = backtest.simulate(both, {}, ds, cfg, Limits(max_weight=0.5))
+    run = backtest.simulate(both, {}, ds, cfg, Limits(max_weight=0.5, rebalance="let_run"))
+    assert full["quarters"][1]["turnover"] > 0.05      # riporta A e B al 50%
+    assert run["quarters"][1]["turnover"] == 0          # nessuna operazione sui titoli già detenuti
+    assert run["quarters"][1]["holdings"][0]["weight"] > 0.5  # A (salito) pesa più del 50%
+    scored = backtest.simulate(both, {}, ds, cfg, Limits(max_weight=1, weighting="score"))
+    assert scored["quarters"][0]["holdings"][0] == {"ticker": "A", "weight": pytest.approx(2 / 3, abs=1e-4), "return": 0.1}
+
+
+def test_one_share_class_per_company():
+    cos = [CompanyData(ticker=t, name=n, currency="USD", price=1, shares_outstanding=1)
+           for t, n in (("FOXA", "Fox Corporation"), ("FOX", "Fox Corporation"), ("KO", "Coca-Cola"))]
+    s = Strategy("x", "x", "", [], lambda pool, p: [(c.ticker, 1.0) for c in pool])
+    assert set(s.select(cos, {}, Limits(max_positions=3))) == {"FOXA", "KO"}

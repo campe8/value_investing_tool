@@ -31,6 +31,7 @@ from .sec_fields import SEC_EXTRA, SEC_SECTIONS
 
 TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
+SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik:010d}.json"
 SEC_TTL = timedelta(days=7)
 FORMS = {"10-K", "10-K/A", "10-KT", "10-Q", "10-Q/A", "20-F", "20-F/A", "40-F", "40-F/A"}
 
@@ -126,8 +127,19 @@ def parse_facts(data: dict) -> list[dict]:
     return rows
 
 
-def update(ticker: str, force: bool = False) -> str:
-    """Scarica i dati SEC del titolo. Ritorna "ok", "unchanged" o "not_sec" (società non USA)."""
+def company_facts(cik: int) -> Optional[dict]:
+    return _get_json(FACTS_URL.format(cik=cik))
+
+
+def submissions(cik: int) -> Optional[dict]:
+    """Anagrafica SEC (nome, codice e descrizione SIC del settore, ...)."""
+    return _get_json(SUBMISSIONS_URL.format(cik=cik))
+
+
+def update(ticker: str, force: bool = False, cik: Optional[int] = None, data: Optional[dict] = None) -> str:
+    """Scarica i dati SEC del titolo. Ritorna "ok", "unchanged" o "not_sec" (società non USA).
+
+    `cik` e `data` permettono di passare un codice SEC e dati già verificati (aziende uscite dall'indice)."""
     from . import data_provider
 
     ticker = ticker.strip().upper()
@@ -138,10 +150,10 @@ def update(ticker: str, force: bool = False) -> str:
     sec_at = row.get("sec_updated_at")
     if not force and sec_at and datetime.now(timezone.utc) - sec_at < SEC_TTL:
         return "unchanged"
-    cik = cik_for(ticker)
+    cik = cik or row.get("cik") or cik_for(ticker)
     if cik is None:
         return "not_sec"
-    data = _get_json(FACTS_URL.format(cik=cik))
+    data = data or company_facts(cik)
     if data is None:
         return "not_sec"
     db.save_sec_facts(ticker, cik, parse_facts(data))

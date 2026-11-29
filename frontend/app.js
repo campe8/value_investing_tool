@@ -1,22 +1,13 @@
 "use strict";
 
 // ---------------------------------------------------------------- parametri
+// "Analizza titolo" e "Screener" usano i parametri predefiniti del tool; quelli personalizzati
+// si definiscono nelle strategie (scheda "Strategie").
 const DEFAULTS = {
   target_return: 0.15, min_margin_of_safety: 0.25, discount_rate: 0.10,
   max_growth: 0.15, terminal_growth: 0.03, exit_multiple: 15,
 };
-const PCT_FIELDS = ["target_return", "min_margin_of_safety", "discount_rate", "max_growth", "terminal_growth"];
-
-function loadSettings() {
-  try {
-    const s = JSON.parse(localStorage.getItem("vit-settings") || "{}");
-    return { ...DEFAULTS, ...s };
-  } catch { return { ...DEFAULTS }; }
-}
-function saveSettings(s) {
-  try { localStorage.setItem("vit-settings", JSON.stringify(s)); } catch { /* storage non disponibile */ }
-}
-let settings = loadSettings();
+const settings = { ...DEFAULTS };
 
 // ---------------------------------------------------------------- formattazione
 const nf = (d = 2) => new Intl.NumberFormat("it-IT", { minimumFractionDigits: d, maximumFractionDigits: d, useGrouping: "always" });
@@ -49,8 +40,9 @@ function fmtCheckValue(c, cur) {
 }
 
 // ---------------------------------------------------------------- API
-async function api(path, body) {
-  const opts = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
+async function api(path, body, method) {
+  const opts = body ? { method: method || "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
+    : method ? { method } : {};
   const res = await fetch(path, opts);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)) : `Errore ${res.status}`);
@@ -208,9 +200,7 @@ async function loadUniverses() {
     const list = await api("/api/universes");
     const opts = list.map((u) => `<option value="${esc(u.id)}">${esc(u.name)} (${u.count})</option>`).join("");
     document.getElementById("screen-universe").innerHTML = `<option value="">— nessuno (solo ticker aggiuntivi) —</option>` + opts;
-    document.getElementById("pf-universe").innerHTML = `<option value="">— nessuno (solo ticker aggiuntivi) —</option>` + opts;
     document.getElementById("screen-universe").value = list[0]?.id || "";
-    document.getElementById("pf-universe").value = list[0]?.id || "";
   } catch (e) { console.error(e); }
 }
 const parseTickers = (s) => s.split(/[\s,;]+/).map((t) => t.trim()).filter(Boolean);
@@ -260,91 +250,6 @@ function renderScreen(data) {
   }
   return html;
 }
-
-// ---------------------------------------------------------------- portafoglio
-document.getElementById("portfolio-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const out = document.getElementById("portfolio-result");
-  const btn = e.submitter; btn.disabled = true;
-  out.innerHTML = `<div class="loading">Analisi dei titoli e costruzione del portafoglio…</div>`;
-  try {
-    const data = await api("/api/portfolio", {
-      universe: document.getElementById("pf-universe").value || null,
-      tickers: parseTickers(document.getElementById("pf-tickers").value),
-      capital: Number(document.getElementById("pf-capital").value),
-      base_currency: document.getElementById("pf-currency").value,
-      max_positions: Number(document.getElementById("pf-maxpos").value),
-      max_weight: Number(document.getElementById("pf-maxw").value) / 100,
-      max_sector: Number(document.getElementById("pf-maxs").value) / 100,
-      settings,
-    });
-    out.innerHTML = renderPortfolio(data);
-    out.querySelectorAll("tr[data-ticker]").forEach((tr) => tr.addEventListener("click", () => runAnalyze(tr.dataset.ticker)));
-  } catch (err) {
-    out.innerHTML = `<div class="error">${esc(err.message)}</div>`;
-  } finally { btn.disabled = false; }
-});
-
-function renderPortfolio(p) {
-  const bc = p.base_currency;
-  let html = `<div class="card"><div class="kpis">
-    <div class="kpi"><div class="lbl">Investito</div><div class="val">${fmtMoney(p.invested, bc, 0)}</div></div>
-    <div class="kpi"><div class="lbl">Liquidità</div><div class="val">${fmtMoney(p.cash, bc, 0)} <span class="hint">(${fmtPct(p.cash_weight, 0)})</span></div></div>
-    <div class="kpi"><div class="lbl">Rend. atteso parte investita</div><div class="val">${fmtPct(p.expected_return_invested)}</div></div>
-    <div class="kpi"><div class="lbl">Rend. atteso totale</div><div class="val">${fmtPct(p.expected_return_total)}</div></div>
-  </div>${p.message ? `<div class="verdict-box">${esc(p.message)}</div>` : ""}</div>`;
-  if (p.positions.length) {
-    html += `<div class="card"><h2>Titoli da acquistare</h2><div class="table-wrap"><table><thead><tr>
-      <th>Titolo</th><th>Settore</th><th class="num">Prezzo</th><th class="num">N° azioni</th><th class="num">Importo (${esc(bc)})</th>
-      <th class="num">Peso</th><th class="num">Rend. atteso</th><th class="num">Margine sicurezza</th><th class="num">Comprare sotto</th></tr></thead><tbody>
-      ${p.positions.map((x) => `<tr class="clickable" data-ticker="${esc(x.ticker)}">
-        <td><strong>${esc(x.ticker)}</strong><br><span class="hint">${esc(x.name)}</span></td><td>${esc(x.sector)}</td>
-        <td class="num">${fmtMoney(x.price, x.currency)}</td><td class="num"><strong>${x.shares}</strong></td>
-        <td class="num">${fmtNum(x.amount, 0)}</td><td class="num">${fmtPct(x.weight)}</td>
-        <td class="num">${fmtPct(x.expected_return)}</td><td class="num">${fmtPct(x.margin_of_safety)}</td>
-        <td class="num">${fmtMoney(x.buy_below_price, x.currency)}</td></tr>`).join("")}
-      </tbody></table></div>
-      <p class="hint">Se il prezzo sale sopra "Comprare sotto", meglio rimandare l'acquisto. Un numero di azioni pari a 0 indica capitale insufficiente per quel titolo.</p></div>`;
-  }
-  if (p.watchlist.length) {
-    html += `<div class="card"><h2>Lista d'attesa: ottime aziende, oggi troppo care</h2><div class="table-wrap"><table><thead><tr>
-      <th>Titolo</th><th class="num">Prezzo</th><th class="num">Comprare sotto</th><th class="num">Distanza</th><th class="num">Qualità</th></tr></thead><tbody>
-      ${p.watchlist.map((w) => {
-        const dist = w.buy_below_price ? w.price / w.buy_below_price - 1 : null;
-        return `<tr class="clickable" data-ticker="${esc(w.ticker)}"><td><strong>${esc(w.ticker)}</strong><br><span class="hint">${esc(w.name)}</span></td>
-          <td class="num">${fmtMoney(w.price, w.currency)}</td><td class="num">${fmtMoney(w.buy_below_price, w.currency)}</td>
-          <td class="num neg">${dist == null ? "–" : "+" + fmtPct(dist, 0)}</td><td class="num">${fmtNum(w.quality, 0)}</td></tr>`;
-      }).join("")}</tbody></table></div></div>`;
-  }
-  return html;
-}
-
-// ---------------------------------------------------------------- form parametri
-const settingsForm = document.getElementById("settings-form");
-function fillSettingsForm() {
-  for (const [k, v] of Object.entries(settings)) {
-    const el = settingsForm.elements[k];
-    if (el) el.value = PCT_FIELDS.includes(k) ? +(v * 100).toFixed(2) : v;
-  }
-}
-settingsForm.addEventListener("submit", (e) => {
-  e.preventDefault();
-  const s = {};
-  for (const k of Object.keys(DEFAULTS)) {
-    const v = Number(settingsForm.elements[k].value);
-    s[k] = PCT_FIELDS.includes(k) ? v / 100 : v;
-  }
-  if (s.terminal_growth >= s.discount_rate) {
-    document.getElementById("settings-saved").textContent = "La crescita perpetua deve essere inferiore al tasso di sconto.";
-    return;
-  }
-  settings = s; saveSettings(s);
-  document.getElementById("settings-saved").textContent = "Salvato ✓";
-  setTimeout(() => (document.getElementById("settings-saved").textContent = ""), 2000);
-});
-document.getElementById("settings-reset").addEventListener("click", () => {
-  settings = { ...DEFAULTS }; saveSettings(settings); fillSettingsForm();
-});
 
 // ---------------------------------------------------------------- selettore azienda (condiviso)
 let companies = [];
@@ -608,8 +513,8 @@ function renderPrices() {
   bindGoto(out, d.ticker);
   pxTableLimit = 250;
   renderPriceRows();
-  drawLineChart(document.getElementById("px-chart"), pts.map((p) => ({ date: p.date, v: p[series] })),
-    { currency: cur, log: document.getElementById("px-log").checked, label: seriesLabel, fmtDate });
+  drawLineChart(document.getElementById("px-chart"), [{ label: seriesLabel, pts: pts.map((p) => ({ date: p.date, v: p[series] })) }],
+    { log: document.getElementById("px-log").checked, fmtV: (v) => fmtMoney(v, cur), fmtDate });
 }
 
 function renderPriceRows() {
@@ -645,13 +550,14 @@ function logTicks(lo, hi) {
   return ticks.length >= 2 ? ticks : niceTicks(lo, hi);
 }
 
-function drawLineChart(el, pts, opt) {
+function drawLineChart(el, series, opt) {
   const NS = "http://www.w3.org/2000/svg";
-  const W = Math.max(el.clientWidth, 280), H = 300;
+  const W = Math.max(el.clientWidth, 280), H = opt.height || 300;
   const m = { t: 12, r: 16, b: 28, l: 60 };
   const iw = W - m.l - m.r, ih = H - m.t - m.b;
-  const xs = pts.map((p) => new Date(p.date + "T00:00:00").getTime());
-  const vs = pts.map((p) => p.v);
+  const base = series[0].pts;
+  const xs = base.map((p) => new Date(p.date + "T00:00:00").getTime());
+  const vs = series.flatMap((s) => s.pts.map((p) => p.v)).filter((v) => v != null && isFinite(v));
   const useLog = opt.log && Math.min(...vs) > 0;
   const f = useLog ? Math.log10 : (v) => v;
   let lo = Math.min(...vs), hi = Math.max(...vs);
@@ -686,35 +592,58 @@ function drawLineChart(el, pts, opt) {
   }
   mk("line", { x1: m.l, x2: W - m.r, y1: m.t + ih, y2: m.t + ih, class: "baseline" }, svg);
 
-  // linea
-  const dPath = pts.map((p, i) => `${i ? "L" : "M"}${X(xs[i]).toFixed(1)},${Y(p.v).toFixed(1)}`).join("");
-  mk("path", { d: dPath, class: "series-line" }, svg);
+  // periodi evidenziati (es. detenzione in portafoglio)
+  for (const b of opt.bands || []) {
+    const xa = Math.max(X(new Date(b.from + "T00:00:00").getTime()), m.l);
+    const xb = Math.min(X(new Date(b.to + "T00:00:00").getTime()), W - m.r);
+    if (xb > xa) mk("rect", { x: xa, y: m.t, width: xb - xa, height: ih, class: "band" }, svg);
+  }
+
+  // linee (la prima serie disegnata per ultima, sopra le altre)
+  for (const s of series.slice().reverse()) {
+    const d = s.pts.map((p, i) => (p.v == null ? "" : `${i ? "L" : "M"}${X(xs[i]).toFixed(1)},${Y(p.v).toFixed(1)}`)).join("");
+    mk("path", { d, class: `series-line ${s.cls || ""}` }, svg);
+  }
 
   // hover
   const cross = mk("line", { y1: m.t, y2: m.t + ih, class: "crosshair", visibility: "hidden" }, svg);
-  const dot = mk("circle", { r: 4.5, class: "hover-dot", visibility: "hidden" }, svg);
+  const dots = series.map((s) => mk("circle", { r: 4.5, class: `hover-dot ${s.cls || ""}`, visibility: "hidden" }, svg));
   const hit = mk("rect", { x: m.l, y: m.t, width: iw, height: ih, fill: "transparent" }, svg);
   el.replaceChildren(svg);
   const tip = document.createElement("div");
   tip.className = "chart-tip"; tip.hidden = true;
-  const tv = document.createElement("strong"), td = document.createElement("span");
-  tip.append(tv, td); el.appendChild(tip);
+  el.appendChild(tip);
 
-  let idx = pts.length - 1;
+  let idx = xs.length - 1;
   const show = (i) => {
-    idx = Math.max(0, Math.min(pts.length - 1, i));
-    const x = X(xs[idx]), y = Y(pts[idx].v);
+    idx = Math.max(0, Math.min(xs.length - 1, i));
+    const x = X(xs[idx]);
     cross.setAttribute("x1", x); cross.setAttribute("x2", x); cross.setAttribute("visibility", "visible");
-    dot.setAttribute("cx", x); dot.setAttribute("cy", y); dot.setAttribute("visibility", "visible");
-    tv.textContent = fmtMoney(pts[idx].v, opt.currency);
-    td.textContent = `${opt.label} · ${opt.fmtDate(pts[idx].date)}`;
+    tip.replaceChildren();
+    series.forEach((s, k) => {
+      const v = s.pts[idx]?.v;
+      dots[k].setAttribute("visibility", v == null ? "hidden" : "visible");
+      if (v != null) { dots[k].setAttribute("cx", x); dots[k].setAttribute("cy", Y(v)); }
+      const row = document.createElement("div");
+      row.className = "tip-row";
+      const key = document.createElement("i"); key.className = `key ${s.cls || ""}`;
+      const val = document.createElement("strong"); val.textContent = v == null ? "–" : opt.fmtV(v);
+      const lbl = document.createElement("span"); lbl.textContent = s.label;
+      row.append(key, val, lbl);
+      tip.appendChild(row);
+    });
+    const dl = document.createElement("span"); dl.className = "tip-date"; dl.textContent = opt.fmtDate(base[idx].date);
+    tip.appendChild(dl);
     tip.hidden = false;
     const scale = el.clientWidth / W;
     const left = x * scale, tw = tip.offsetWidth;
+    const yTop = Math.min(...series.map((s) => (s.pts[idx]?.v == null ? H : Y(s.pts[idx].v))));
     tip.style.left = `${Math.min(Math.max(left - tw / 2, 0), el.clientWidth - tw)}px`;
-    tip.style.top = `${Math.max(y * scale - 58, 0)}px`;
+    tip.style.top = `${Math.max(yTop * scale - tip.offsetHeight - 12, 0)}px`;
   };
-  const hide = () => { cross.setAttribute("visibility", "hidden"); dot.setAttribute("visibility", "hidden"); tip.hidden = true; };
+  const hide = () => {
+    cross.setAttribute("visibility", "hidden"); dots.forEach((d) => d.setAttribute("visibility", "hidden")); tip.hidden = true;
+  };
   const nearest = (px) => {
     const t = x0 + ((px - m.l) / iw) * (x1 - x0);
     let a = 0, b = xs.length - 1;
@@ -737,16 +666,637 @@ function drawLineChart(el, pts, opt) {
 let resizeTimer;
 window.addEventListener("resize", () => {
   clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => { if (pxState.data && document.getElementById("tab-prices").classList.contains("active")) renderPrices(); }, 200);
+  resizeTimer = setTimeout(() => {
+    if (pxState.data && document.getElementById("tab-prices").classList.contains("active")) renderPrices();
+    if (document.getElementById("tab-strategies").classList.contains("active")) {
+      drawStrategyChart();
+      if (strat.result) {
+        const sel = document.querySelector(".gantt-label.selected")?.dataset.ticker;
+        renderHoldingsGantt(strat.result);
+        if (sel) document.querySelectorAll(".gantt-bar, .gantt-label").forEach((e) => e.classList.toggle("selected", e.dataset.ticker === sel));
+      }
+      drawHoldingChart();
+    }
+  }, 200);
 });
 
+// ---------------------------------------------------------------- strategie
+const RATING_LABELS = ["scarso", "buono", "ottimo", "eccellente"];
+const ratingBadge = (r) => (r ? `<span class="badge r-${esc(r)}">${esc(r)}</span>` : "");
+const strat = { types: null, list: [], editing: null, result: null, chartData: null };
+
+async function loadStrategyTypes() {
+  if (!strat.types) strat.types = await api("/api/strategy-types");
+  return strat.types;
+}
+
+async function openStrategies(selectId = null) {
+  const listEl = document.getElementById("strat-list");
+  try {
+    await loadStrategyTypes();
+    strat.list = await api("/api/strategies");
+    renderStrategyList();
+    const wanted = strat.list.find((x) => x.id === selectId);
+    if (wanted) openEditor(wanted);
+    else if (!strat.list.length && !strat.editing) openEditor(null);
+  } catch (e) {
+    listEl.innerHTML = `<div class="error">${esc(e.message)}</div>`;
+  }
+}
+
+function typeOf(id) { return strat.types.types.find((t) => t.id === id) || strat.types.types[0]; }
+const fmtYears = (v) => `${fmtNum(v, v % 1 ? 1 : 0)} ${v === 1 ? "anno" : "anni"}`;
+const fmtDateIt = (s) => (s ? new Date(s + "T00:00:00").toLocaleDateString("it-IT") : "oggi");
+
+function renderStrategyList() {
+  const el = document.getElementById("strat-list");
+  if (!strat.list.length) {
+    el.innerHTML = `<div class="card empty">Nessuna strategia salvata. Crea la prima con <strong>+ Nuova strategia</strong>.</div>`;
+    return;
+  }
+  el.innerHTML = `<div class="strat-grid">${strat.list.map((s) => `
+    <button type="button" class="strat-card${strat.editing?.id === s.id ? " active" : ""}" data-sid="${s.id}">
+      <span class="strat-name">${esc(s.name)}</span>
+      <span class="hint">${esc(typeOf(s.type).name)}</span>
+      <span class="strat-meta">T1 ${fmtYears(s.t1_years)} · T2 ${fmtYears(s.t2_years)} · dal ${fmtDateIt(s.start_date)}</span>
+      ${s.last_run_id
+        ? `<span class="strat-res"><strong>${fmtPct(s.last_annual_return)}</strong>/anno ${ratingBadge(s.last_rating)}
+            <span class="hint">S&amp;P 500 ${fmtPct(s.last_benchmark)}</span></span>`
+        : `<span class="hint">Backtest non ancora eseguito</span>`}
+    </button>`).join("")}</div>`;
+  el.querySelectorAll("[data-sid]").forEach((b) => b.addEventListener("click", () => {
+    openEditor(strat.list.find((s) => s.id === Number(b.dataset.sid)));
+  }));
+}
+
+document.getElementById("strat-new").addEventListener("click", () => openEditor(null));
+
+// Modulo di una strategia (nuova se s è null)
+function openEditor(s) {
+  const T = strat.types;
+  const type = typeOf(s?.type || T.types[0].id);
+  const lim = { ...T.limits, ...(s?.limits || {}) };
+  strat.editing = s;
+  renderStrategyList();
+  const pval = (p) => (s?.params?.[p.name] ?? p.default);
+  const shown = (p, v) => (p.kind === "pct" ? +(v * 100).toFixed(2) : v);
+  const field = (name, label, value, attrs, help, unit) => `<label>${esc(label)}
+      <span class="with-unit"><input name="${name}" type="number" value="${value}" ${attrs} required>${unit ? `<em>${esc(unit)}</em>` : ""}</span>
+      ${help ? `<small>${esc(help)}</small>` : ""}</label>`;
+
+  const ed = document.getElementById("strat-editor");
+  ed.innerHTML = `<form id="strat-form" class="card">
+    <div class="editor-head"><h2>${s ? "Modifica strategia" : "Nuova strategia"}</h2>
+      ${s ? `<button type="button" class="link-btn danger" id="strat-delete">Elimina</button>` : ""}</div>
+    <div class="form-grid">
+      <label class="wide">Nome<input name="name" maxlength="80" required value="${esc(s?.name || "")}" placeholder="es. Qualità e valore, 15 titoli"></label>
+      <label class="wide">Tipo di strategia
+        <select name="type">${T.types.map((t) => `<option value="${t.id}" ${t.id === type.id ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select>
+        <small>${esc(type.description)}</small></label>
+    </div>
+
+    <h3>Periodi</h3>
+    <div class="form-grid">
+      ${field("t1_years", "Bilanci analizzati (T1)", s?.t1_years ?? T.defaults.t1_years, 'min="1" max="10" step="1"',
+        "A ogni data x si valutano i bilanci del periodo [x − T1, x] già depositati.", "anni")}
+      ${field("t2_years", "Test sui prezzi (T2)", s?.t2_years ?? T.defaults.t2_years, 'min="0.5" max="10" step="0.5"',
+        "Il risultato si misura sui prezzi da x a x + T2 (ribilanciamento trimestrale).", "anni")}
+      <label>Backtest dal<input name="start_date" type="date" min="2009-01-01" value="${s?.start_date || T.defaults.start_date}" required>
+        <small>Prima data x. I bilanci SEC partono dal 2009.</small></label>
+      <label>Backtest fino al<input name="end_date" type="date" value="${s?.end_date || ""}">
+        <small>Vuoto = fino a oggi.</small></label>
+    </div>
+
+    <h3>Parametri della strategia</h3>
+    <div class="form-grid">
+      ${type.params.map((p) => field(`p_${p.name}`, p.label, shown(p, pval(p)),
+        `step="${p.kind === "pct" ? +(p.step * 100).toFixed(2) / 2 : p.step / 5}" min="0"`, p.help, p.kind === "pct" ? "%" : "")).join("")}
+    </div>
+
+    <h3>Limiti del portafoglio</h3>
+    <div class="form-grid">
+      ${field("l_max_positions", "Numero massimo di titoli", lim.max_positions, 'min="1" max="50" step="1"', "")}
+      ${field("l_max_weight", "Peso massimo per titolo", +(lim.max_weight * 100).toFixed(2), 'min="1" max="100" step="1"',
+        "Se i titoli scelti sono pochi, la parte restante resta in liquidità.", "%")}
+      ${field("l_max_per_sector", "Titoli massimi per settore", lim.max_per_sector, 'min="0" max="50" step="1"', "0 = nessun limite.")}
+      ${field("l_min_market_cap", "Capitalizzazione minima", lim.min_market_cap, 'min="0" step="0.5"', "", "mld USD")}
+      ${field("cost", "Costo per operazione", +((s?.cost ?? T.defaults.cost) * 100).toFixed(3), 'min="0" max="2" step="0.05"',
+        "Commissioni e spread su ogni acquisto o vendita.", "%")}
+      <label class="wide">Pesi dei titoli
+        <select name="l_weighting">${Object.entries(T.weightings).map(([k, v]) =>
+          `<option value="${k}" ${lim.weighting === k ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>
+        <small>Proporzionali: più peso ai titoli con punteggio più alto (per il giudizio del tool: rendimento atteso × qualità),
+          sempre entro il peso massimo.</small></label>
+      <label class="wide">Ribilanciamento trimestrale
+        <select name="l_rebalance">${Object.entries(T.rebalances).map(([k, v]) =>
+          `<option value="${k}" ${lim.rebalance === k ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>
+        <small>Lascia correre: i titoli ancora scelti mantengono il peso raggiunto (anche oltre il massimo); si vendono
+          solo quelli usciti e i nuovi entrano con la liquidità disponibile.</small></label>
+    </div>
+    <fieldset class="sectors"><legend>Settori esclusi</legend>
+      ${T.sectors.map((sec) => `<label class="chk"><input type="checkbox" name="exclude" value="${esc(sec)}"
+        ${lim.exclude_sectors.includes(sec) ? "checked" : ""}> ${esc(sec)}</label>`).join("")}
+      <small class="hint">Le aziende uscite dall'indice non hanno il settore e non vengono escluse.</small>
+    </fieldset>
+    <label class="notes-field">Note<textarea name="notes" rows="2" maxlength="2000">${esc(s?.notes || "")}</textarea></label>
+
+    <div class="actions">
+      <button type="submit" class="primary" data-run="1">Salva ed esegui backtest</button>
+      <button type="submit" data-run="0">Salva</button>
+      <span id="strat-msg" class="hint"></span>
+    </div>
+  </form>`;
+
+  const form = ed.querySelector("#strat-form");
+  form.elements.type.addEventListener("change", () => openEditor({ ...(collectStrategy(form)), id: s?.id }));
+  form.addEventListener("submit", (e) => { e.preventDefault(); saveStrategy(form, s?.id, e.submitter?.dataset.run === "1"); });
+  ed.querySelector("#strat-delete")?.addEventListener("click", () => deleteStrategy(s));
+  if (s?.last_run_id) loadLastBacktest(s.id);
+  else document.getElementById("strat-result").innerHTML = "";
+}
+
+function collectStrategy(form) {
+  const type = typeOf(form.elements.type.value);
+  const num = (n) => Number(form.elements[n].value);
+  const params = {};
+  for (const p of type.params) params[p.name] = p.kind === "pct" ? num(`p_${p.name}`) / 100 : num(`p_${p.name}`);
+  return {
+    name: form.elements.name.value.trim(), type: type.id, params,
+    limits: {
+      max_positions: num("l_max_positions"), max_weight: num("l_max_weight") / 100,
+      max_per_sector: num("l_max_per_sector"), min_market_cap: num("l_min_market_cap"),
+      exclude_sectors: [...form.querySelectorAll('input[name="exclude"]:checked')].map((c) => c.value),
+      weighting: form.elements.l_weighting.value, rebalance: form.elements.l_rebalance.value,
+    },
+    t1_years: num("t1_years"), t2_years: num("t2_years"),
+    start_date: form.elements.start_date.value, end_date: form.elements.end_date.value || null,
+    cost: num("cost") / 100, notes: form.elements.notes.value.trim() || null,
+  };
+}
+
+async function saveStrategy(form, sid, run) {
+  const msg = document.getElementById("strat-msg");
+  const buttons = form.querySelectorAll("button");
+  buttons.forEach((b) => (b.disabled = true));
+  msg.textContent = "Salvataggio…";
+  try {
+    const body = collectStrategy(form);
+    const saved = await api(sid ? `/api/strategies/${sid}` : "/api/strategies", body, sid ? "PUT" : "POST");
+    strat.editing = saved;
+    strat.list = await api("/api/strategies");
+    renderStrategyList();
+    msg.textContent = "Salvata ✓";
+    if (run) await runBacktest(saved.id);
+    openEditor(strat.list.find((x) => x.id === saved.id) || saved);
+  } catch (e) {
+    msg.textContent = "";
+    document.getElementById("strat-result").innerHTML = `<div class="error">${esc(e.message)}</div>`;
+  } finally {
+    buttons.forEach((b) => (b.disabled = false));
+  }
+}
+
+async function deleteStrategy(s) {
+  if (!confirm(`Eliminare la strategia "${s.name}" e i suoi backtest?`)) return;
+  try {
+    await api(`/api/strategies/${s.id}`, null, "DELETE");
+    strat.editing = null;
+    document.getElementById("strat-editor").innerHTML = "";
+    document.getElementById("strat-result").innerHTML = "";
+    await openStrategies();
+  } catch (e) {
+    document.getElementById("strat-result").innerHTML = `<div class="error">${esc(e.message)}</div>`;
+  }
+}
+
+async function runBacktest(sid) {
+  const out = document.getElementById("strat-result");
+  out.innerHTML = `<div class="card loading">Backtest in corso… La prima volta per un nuovo periodo o un nuovo T1
+    servono circa un minuto per preparare i dati; poi pochi secondi.</div>`;
+  out.scrollIntoView({ behavior: "smooth", block: "start" });
+  const r = await api(`/api/strategies/${sid}/backtest`, {}, "POST");
+  renderBacktest(r);
+  strat.list = await api("/api/strategies");
+  renderStrategyList();
+}
+
+async function loadLastBacktest(sid) {
+  const out = document.getElementById("strat-result");
+  try {
+    renderBacktest(await api(`/api/strategies/${sid}/backtest`));
+  } catch (e) {
+    out.innerHTML = "";
+  }
+}
+
+function renderBacktest(r) {
+  strat.result = r;
+  const out = document.getElementById("strat-result");
+  const m = r.metrics, w = m.windows, c = r.config;
+  const t2 = fmtYears(c.t2_years);
+  const ratingCounts = RATING_LABELS.map((lbl) => `<div class="rating-tile">
+      <span class="badge r-${lbl}">${lbl}</span><strong>${w.ratings[lbl] || 0}</strong></div>`).join("");
+  const kpi = (lbl, val, sub = "") => `<div class="kpi"><div class="lbl">${lbl}</div><div class="val">${val}</div>${sub ? `<div class="sub">${sub}</div>` : ""}</div>`;
+
+  out.innerHTML = `<div class="card">
+    <div class="company-head"><div><h2>Risultato del backtest</h2>
+      <div class="sub">${fmtDateIt(c.start)} → ${fmtDateIt(c.end)} · T1 ${fmtYears(c.t1_years)} · T2 ${t2} ·
+        ribilanciamento ${(r.limits || c.limits || {}).rebalance === "let_run" ? "trimestrale (lascia correre)" : "trimestrale completo"} ·
+        pesi ${(r.limits || c.limits || {}).weighting === "score" ? "proporzionali al punteggio" : "uguali"} · eseguito il ${new Date(r.created_at || Date.now()).toLocaleString("it-IT")}</div></div>
+      <div style="text-align:right">${ratingBadge(m.rating ? m.rating : "")}</div></div>
+    <div class="kpis">
+      ${kpi("Rendimento annuo", `<span class="${cls(m.annual_return)}">${fmtPct(m.annual_return)}</span>`, ratingBadge(m.rating))}
+      ${kpi("S&amp;P 500 (SPY)", fmtPct(m.benchmark_annual_return), `differenza ${fmtSigned(m.annual_return - m.benchmark_annual_return)}`)}
+      ${kpi("Universo a pesi uguali", fmtPct(m.equal_weight_annual_return), "tutti i componenti valutabili")}
+      ${kpi(`Mediana finestre di ${t2}`, fmtPct(w.median), ratingBadge(w.median_rating))}
+      ${kpi("Finestre che battono l'S&amp;P 500", fmtPct(w.beat_benchmark_pct, 0), `${w.count} finestre`)}
+      ${kpi("Perdita massima", `<span class="neg">${fmtPct(m.max_drawdown)}</span>`, `volatilità ${fmtPct(m.volatility)}`)}
+      ${kpi("Titoli in media", fmtNum(m.avg_positions, 1), `investito ${fmtPct(m.avg_invested, 0)}`)}
+      ${kpi("Copertura dell'indice", fmtPct(m.coverage, 0), "componenti con dati a ogni trimestre")}
+    </div>
+  </div>
+  <div class="card">
+    <h2>Valore di 100 investiti</h2>
+    <div class="legend"><span><i class="key s-main"></i>Strategia</span><span><i class="key s-bench"></i>S&amp;P 500 (SPY)</span></div>
+    <div class="chart" id="strat-chart" tabindex="0" aria-label="Valore del portafoglio della strategia e dell'S&P 500; usa le frecce per scorrere i trimestri"></div>
+  </div>
+  <div class="card">
+    <h2>Finestre di test di ${t2}</h2>
+    <p class="hint">Rendimento annuo ottenuto partendo da ogni trimestre x e tenendo la strategia fino a x + T2.
+      Peggiore ${fmtPct(w.min)}, migliore ${fmtPct(w.max)}, media ${fmtPct(w.mean)}.</p>
+    <div class="rating-tiles">${ratingCounts}</div>
+    <details><summary>Dettaglio delle ${w.count} finestre</summary>
+      <div class="table-wrap"><table><thead><tr><th>Dal</th><th class="num">Strategia</th><th class="num">S&amp;P 500</th><th>Giudizio</th></tr></thead>
+      <tbody>${w.detail.map((x) => `<tr><td>${fmtDateIt(x.start)}</td><td class="num">${fmtPct(x.return)}</td>
+        <td class="num">${fmtPct(x.benchmark)}</td><td>${ratingBadge(x.rating)}</td></tr>`).join("")}</tbody></table></div>
+    </details>
+  </div>
+  <div class="card">
+    <h2>Titoli in portafoglio</h2>
+    <p class="hint">Ogni barra è un periodo di detenzione; il colore indica il rendimento del periodo e il numero a destra
+      il rendimento complessivo del titolo. Clicca su una barra o su un titolo per vederne il prezzo.</p>
+    <div class="legend gantt-legend">
+      <span><i class="swatch g-neg2"></i>oltre −25%</span><span><i class="swatch g-neg1"></i>da −25% a 0</span>
+      <span><i class="swatch g-pos1"></i>da 0 a +25%</span><span><i class="swatch g-pos2"></i>oltre +25%</span></div>
+    <div id="gantt" class="gantt"></div>
+    <div id="holding-detail"></div>
+    <p class="hint">${fmtNum(c.tickers, 0)} aziende con dati (componenti dell'S&amp;P 500 nel periodo, comprese ${"le uscite dall'indice disponibili"}).
+      I titoli del passato possono oggi avere un altro nome o non essere più quotati.</p>
+  </div>
+  <div class="card">
+    <h2>Dettaglio trimestre per trimestre</h2>
+    <p class="hint">Composizione del portafoglio e operazioni di ribilanciamento all'inizio di ogni trimestre.</p>
+    <div id="ledger"></div>
+  </div>`;
+  drawStrategyChart();
+  renderHoldingsGantt(r);
+  renderLedger(null);
+  if (strat.pendingHolding) { showHolding(strat.pendingHolding); strat.pendingHolding = null; }
+}
+
+function fmtSigned(v, d = 1) {
+  if (v == null || !isFinite(v)) return "–";
+  return (v > 0 ? "+" : "") + fmtPct(v, d);
+}
+
+function drawStrategyChart() {
+  const r = strat.result, el = document.getElementById("strat-chart");
+  if (!r || !el) return;
+  // curva del valore: 100 all'inizio, poi composizione dei rendimenti trimestrali
+  const qs = r.quarters;
+  let a = 100, b = 100;
+  const main = [{ date: qs[0].date, v: 100 }], bench = [{ date: qs[0].date, v: 100 }];
+  qs.forEach((q, i) => {
+    a *= 1 + q.return; b = q.benchmark == null || b == null ? null : b * (1 + q.benchmark);
+    const next = qs[i + 1]?.date || nextQuarter(q.date);
+    main.push({ date: next, v: a }); bench.push({ date: next, v: b });
+  });
+  drawLineChart(el, [{ label: "Strategia", pts: main, cls: "s-main" }, { label: "S&P 500 (SPY)", pts: bench, cls: "s-bench" }],
+    { log: false, fmtV: (v) => nf(0).format(v), fmtDate: (s) => fmtDateIt(s) });
+}
+
+function nextQuarter(iso) {
+  let [y, m] = iso.split("-").map(Number);
+  m += 3;
+  if (m > 12) { m -= 12; y += 1; }
+  return `${y}-${String(m).padStart(2, "0")}-01`;
+}
+
+// ---------------------------------------------------------------- titoli in portafoglio (Gantt)
+// Periodi di detenzione continuativi per titolo, ricavati dai trimestri del backtest
+function holdingSpans(quarters) {
+  const spans = {}, open = {};
+  quarters.forEach((q, i) => {
+    const end = quarters[i + 1]?.date || nextQuarter(q.date);
+    const held = new Set();
+    for (const h of q.holdings) {
+      held.add(h.ticker);
+      let sp = open[h.ticker];
+      if (!sp) {
+        sp = open[h.ticker] = { ticker: h.ticker, from: q.date, to: end, growth: 1, quarters: 0, weight: 0 };
+        (spans[h.ticker] ||= []).push(sp);
+      }
+      sp.to = end; sp.growth *= 1 + h.return; sp.quarters += 1; sp.weight += h.weight;
+    }
+    for (const t of Object.keys(open)) if (!held.has(t)) delete open[t];
+  });
+  for (const list of Object.values(spans)) for (const sp of list) finishSpan(sp);
+  return spans;
+}
+function finishSpan(sp) {
+  sp.total = sp.growth - 1;
+  // sotto l'anno il rendimento annualizzato è fuorviante (un trimestre a -50% diventerebbe -94%/anno)
+  sp.annual = sp.quarters < 4 ? null : sp.growth > 0 ? sp.growth ** (4 / sp.quarters) - 1 : -1;
+  sp.avgWeight = sp.weight / sp.quarters;
+  return sp;
+}
+const fmtAnnual = (v) => (v == null ? "meno di un anno" : fmtSigned(v));
+// Colore per il rendimento del periodo: blu (guadagno) / rosso (perdita), più intenso oltre ±25%
+function spanClass(total) {
+  if (total >= 0.25) return "g-pos2";
+  if (total >= 0) return "g-pos1";
+  if (total > -0.25) return "g-neg1";
+  return "g-neg2";
+}
+
+function renderHoldingsGantt(r) {
+  const spans = holdingSpans(r.quarters);
+  const rows = Object.entries(spans).sort((a, b) => a[1][0].from.localeCompare(b[1][0].from) || a[0].localeCompare(b[0]));
+  const box = document.getElementById("gantt");
+  if (!rows.length) { box.innerHTML = `<p class="hint">Nessun titolo acquistato nel periodo.</p>`; return; }
+  strat.spans = spans;
+  const NS = "http://www.w3.org/2000/svg";
+  const W = Math.max(box.clientWidth, 320), LBL = W > 700 ? 230 : 64, R = 56, ROW = 22, BAR = 14;
+  const maxName = Math.floor((LBL - 70) / 6.2);
+  const iw = W - LBL - R;
+  const t = (s) => new Date(s + "T00:00:00").getTime();
+  const x0 = t(r.quarters[0].date), x1 = t(nextQuarter(r.quarters[r.quarters.length - 1].date));
+  const X = (s) => LBL + ((t(s) - x0) / (x1 - x0)) * iw;
+  const mk = (tag, attrs, parent) => {
+    const e = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    parent?.appendChild(e); return e;
+  };
+  const years = [];
+  for (let y = new Date(x0).getFullYear() + 1; t(`${y}-01-01`) < x1; y++) years.push(y);
+  const step = Math.ceil(years.length / Math.max(2, Math.floor(iw / 48)));
+
+  // asse degli anni (fisso sopra l'area che scorre)
+  const axis = mk("svg", { viewBox: `0 0 ${W} 22`, width: W, height: 22, class: "gantt-axis" });
+  years.forEach((y, i) => {
+    if (i % step) return;
+    mk("text", { x: X(`${y}-01-01`), y: 15, "text-anchor": "middle", class: "axis" }, axis).textContent = y;
+  });
+
+  const H = rows.length * ROW + 6;
+  const svg = mk("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: "list", "aria-label": "Titoli in portafoglio nel tempo" });
+  years.forEach((y) => mk("line", { x1: X(`${y}-01-01`), x2: X(`${y}-01-01`), y1: 0, y2: H, class: "grid" }, svg));
+  rows.forEach(([ticker, list], i) => {
+    const y = i * ROW + 4;
+    if (i % 2) mk("rect", { x: 0, y: y - 4, width: W, height: ROW, class: "gantt-stripe" }, svg);
+    const lbl = mk("text", { x: 4, y: y + BAR - 3, class: "gantt-label", "data-ticker": ticker }, svg);
+    mk("tspan", { class: "gl-ticker" }, lbl).textContent = ticker;
+    const name = companyName(ticker);
+    if (LBL > 100 && name) {
+      mk("tspan", { x: 58, class: "gl-name" }, lbl).textContent = name.length > maxName ? name.slice(0, maxName - 1) + "…" : name;
+      mk("title", {}, lbl).textContent = `${ticker} – ${name}`;
+    }
+    for (const sp of list) {
+      const xa = X(sp.from), xb = Math.max(X(sp.to), xa + 3);
+      const g = mk("g", { class: "gantt-bar", tabindex: 0, role: "listitem", "data-ticker": ticker,
+        "aria-label": `${ticker}: dal ${fmtDateIt(sp.from)} al ${fmtDateIt(sp.to)}, rendimento totale ${fmtSigned(sp.total)}, annuo ${fmtAnnual(sp.annual)}` }, svg);
+      mk("rect", { x: xa, y: y - 3, width: xb - xa, height: BAR + 6, fill: "transparent" }, g);  // area di clic più ampia
+      mk("rect", { x: xa + 1, y, width: Math.max(xb - xa - 2, 2), height: BAR, rx: 3, class: spanClass(sp.total) }, g);
+      g.__span = sp;
+    }
+    const last = list[list.length - 1];
+    const tot = list.reduce((acc, sp) => acc * sp.growth, 1) - 1;
+    mk("text", { x: Math.min(X(last.to) + 6, W - R + 6), y: y + BAR - 3, class: "gantt-value" }, svg).textContent = fmtSigned(tot, 0);
+  });
+
+  const scroller = document.createElement("div");
+  scroller.className = "gantt-scroll";
+  scroller.appendChild(svg);
+  const tip = document.createElement("div");
+  tip.className = "chart-tip"; tip.hidden = true;
+  box.replaceChildren(axis, scroller, tip);
+
+  const showTip = (g, ev) => {
+    const sp = g.__span;
+    tip.replaceChildren();
+    const head = document.createElement("strong"); head.textContent = `${sp.ticker} ${fmtSigned(sp.total)}`;
+    const nm = document.createElement("span"); nm.textContent = companyName(sp.ticker);
+    const l1 = document.createElement("span"); l1.textContent = `annuo ${fmtAnnual(sp.annual)} · peso medio ${fmtPct(sp.avgWeight, 0)}`;
+    const l2 = document.createElement("span"); l2.className = "tip-date";
+    l2.textContent = `dal ${fmtDateIt(sp.from)} al ${fmtDateIt(sp.to)} · ${sp.quarters} ${sp.quarters === 1 ? "trimestre" : "trimestri"}`;
+    tip.append(head, nm, l1, l2);
+    tip.hidden = false;
+    const bb = box.getBoundingClientRect(), rb = g.getBoundingClientRect();
+    const left = (ev?.clientX ?? rb.left + rb.width / 2) - bb.left;
+    tip.style.left = `${Math.min(Math.max(left - tip.offsetWidth / 2, 0), box.clientWidth - tip.offsetWidth)}px`;
+    tip.style.top = `${rb.top - bb.top - tip.offsetHeight - 6}px`;
+  };
+  svg.querySelectorAll(".gantt-bar").forEach((g) => {
+    g.addEventListener("pointermove", (ev) => showTip(g, ev));
+    g.addEventListener("pointerleave", () => (tip.hidden = true));
+    g.addEventListener("focus", () => showTip(g));
+    g.addEventListener("blur", () => (tip.hidden = true));
+    g.addEventListener("click", () => showHolding(g.dataset.ticker));
+    g.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); showHolding(g.dataset.ticker); } });
+  });
+  svg.querySelectorAll(".gantt-label").forEach((l) => l.addEventListener("click", () => showHolding(l.dataset.ticker)));
+}
+
+async function showHolding(ticker) {
+  const list = strat.spans?.[ticker];
+  const out = document.getElementById("holding-detail");
+  if (!list || !out) return;
+  document.querySelectorAll(".gantt-bar, .gantt-label").forEach((e) => e.classList.toggle("selected", e.dataset.ticker === ticker));
+  const from = list[0].from, to = list[list.length - 1].to;
+  const growth = list.reduce((acc, sp) => acc * sp.growth, 1);
+  const quarters = list.reduce((acc, sp) => acc + sp.quarters, 0);
+  const total = finishSpan({ growth, quarters, weight: list.reduce((a, sp) => a + sp.weight, 0) });
+  const years = (new Date(to) - new Date(from)) / (365.25 * 864e5);
+  out.innerHTML = `<div class="loading">Caricamento dei prezzi di ${esc(ticker)}…</div>`;
+  out.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  let px;
+  try {
+    const params = new URLSearchParams({ start: from, end: to, interval: years > 4 ? "1wk" : "1d" });
+    px = await api(`/api/prices/${encodeURIComponent(ticker)}?${params}`);
+  } catch (e) {
+    out.innerHTML = `<div class="error">${esc(e.message)}</div>`;
+    return;
+  }
+  const pts = px.prices.filter((p) => p.adj_close != null).map((p) => ({ date: p.date, v: p.adj_close }));
+  out.innerHTML = `<div class="holding-card">
+    <div class="company-head"><div><h3>${esc(px.name || ticker)} <span class="hint">(${esc(ticker)})</span></h3>
+      <div class="sub">In portafoglio dal ${fmtDateIt(from)} al ${fmtDateIt(to)} · ${quarters} trimestri${list.length > 1 ? ` in ${list.length} periodi` : ""}</div></div>
+      <button type="button" class="link-btn" id="holding-close">Chiudi</button></div>
+    <div class="kpis">
+      <div class="kpi"><div class="lbl">Rendimento totale</div><div class="val ${cls(total.total)}">${fmtSigned(total.total)}</div><div class="sub">dividendi inclusi</div></div>
+      <div class="kpi"><div class="lbl">Rendimento annuo</div><div class="val ${cls(total.annual)}">${total.annual == null ? "–" : fmtSigned(total.annual)}</div>${total.annual == null ? '<div class="sub">meno di un anno</div>' : ratingBadge(rateReturn(total.annual))}</div>
+      <div class="kpi"><div class="lbl">Peso medio in portafoglio</div><div class="val">${fmtPct(total.avgWeight, 0)}</div></div>
+    </div>
+    ${list.length > 1 ? `<div class="table-wrap"><table><thead><tr><th>Periodo</th><th class="num">Trimestri</th><th class="num">Totale</th><th class="num">Annuo</th></tr></thead>
+      <tbody>${list.map((sp) => `<tr><td>${fmtDateIt(sp.from)} → ${fmtDateIt(sp.to)}</td><td class="num">${sp.quarters}</td>
+        <td class="num ${cls(sp.total)}">${fmtSigned(sp.total)}</td><td class="num">${sp.annual == null ? '<span class="hint">&lt; 1 anno</span>' : fmtSigned(sp.annual)}</td></tr>`).join("")}</tbody></table></div>` : ""}
+    <div class="legend"><span><i class="key"></i>Prezzo rettificato per dividendi e split (${esc(px.currency || "USD")})</span>
+      ${list.length > 1 ? `<span><i class="key band-key"></i>Periodi in portafoglio</span>` : ""}</div>
+    ${pts.length ? `<div class="chart" id="holding-chart" tabindex="0" aria-label="Prezzo di ${esc(ticker)} nel periodo di detenzione"></div>`
+      : `<p class="hint">Prezzi non disponibili per questo periodo.</p>`}
+    <p class="hint">Rendimenti calcolati come nel backtest: prezzo di inizio e fine trimestre, dividendi reinvestiti, senza costi di transazione.</p>
+  </div>`;
+  out.querySelector("#holding-close").addEventListener("click", () => {
+    out.innerHTML = "";
+    document.querySelectorAll(".gantt-bar, .gantt-label").forEach((e) => e.classList.remove("selected"));
+  });
+  if (pts.length) {
+    strat.holdingChart = { pts, bands: list.length > 1 ? list.map((sp) => ({ from: sp.from, to: sp.to })) : [], cur: px.currency };
+    drawHoldingChart();
+  }
+}
+
+function drawHoldingChart() {
+  const el = document.getElementById("holding-chart"), h = strat.holdingChart;
+  if (!el || !h) return;
+  drawLineChart(el, [{ label: "Prezzo rettificato", pts: h.pts }],
+    { log: false, fmtV: (v) => fmtMoney(v, h.cur), fmtDate: (s) => fmtDateIt(s), bands: h.bands, height: 260 });
+}
+
+function rateReturn(v) {
+  if (v == null || !isFinite(v)) return null;
+  return v >= 0.20 ? "eccellente" : v >= 0.15 ? "ottimo" : v >= 0.10 ? "buono" : "scarso";
+}
+
+// ---------------------------------------------------------------- dettaglio trimestre per trimestre
+// Ricostruisce, per ogni trimestre, pesi prima/dopo il ribilanciamento, operazioni e valori in denaro.
+// I risultati sono proporzionali al capitale (nessun lotto minimo), quindi basta scalare.
+function quarterLedger(r, capital) {
+  const cost = r.config?.cost ?? 0.001;
+  const cashQ = (1 + (r.config?.cash_return ?? 0)) ** 0.25 - 1;
+  const out = [];
+  let value = capital, prevEnd = {};
+  for (const q of r.quarters) {
+    const after = Object.fromEntries(q.holdings.map((h) => [h.ticker, h]));
+    const tickers = [...new Set([...Object.keys(prevEnd), ...Object.keys(after)])];
+    const investedBefore = Object.values(prevEnd).reduce((a, b) => a + b, 0);
+    const gross = q.holdings.reduce((a, h) => a + h.weight * h.return, 0) + (1 - q.invested) * cashQ;
+    const rows = tickers.map((t) => {
+      const before = prevEnd[t] || 0, h = after[t], w = h ? h.weight : 0;
+      const diff = w - before;
+      let action = "Mantieni";
+      if (!before && w) action = "Compra";
+      else if (before && !w) action = "Vendi tutto";
+      else if (diff > 0.0005) action = "Aumenta";
+      else if (diff < -0.0005) action = "Riduci";
+      return {
+        ticker: t, action, before, after: w, ret: h ? h.return : null,
+        valueBefore: before * value, trade: diff * value, valueAfter: w * value,
+        valueEnd: h ? w * value * (1 + h.return) : 0,
+      };
+    });
+    const order = { "Compra": 0, "Aumenta": 1, "Mantieni": 2, "Riduci": 3, "Vendi tutto": 4 };
+    rows.sort((a, b) => order[a.action] - order[b.action] || b.after - a.after || b.before - a.before);
+    const end = value * (1 + q.return);
+    out.push({
+      q, rows, valueStart: value, valueEnd: end, costs: q.turnover * cost * value,
+      cashBefore: Math.max(0, 1 - investedBefore) * value, cashAfter: Math.max(0, 1 - q.invested) * value,
+      cashEnd: Math.max(0, 1 - q.invested) * value * (1 + cashQ),
+    });
+    prevEnd = gross > -1 ? Object.fromEntries(q.holdings.map((h) => [h.ticker, h.weight * (1 + h.return) / (1 + gross)])) : {};
+    value = end;
+  }
+  return out;
+}
+
+const companyName = (t) => strat.result?.names?.[t] || "";
+const fmtUsd = (v) => (v == null || !isFinite(v) ? "–" : `${nf(0).format(v)} $`);
+const fmtUsdSigned = (v) => (v == null || !isFinite(v) || Math.abs(v) < 0.5 ? "–" : `${v > 0 ? "+" : "−"}${nf(0).format(Math.abs(v))} $`);
+
+function loadCapital() {
+  try { return Number(localStorage.getItem("vit-bt-capital")) || 10000; } catch { return 10000; }
+}
+
+function renderLedger(idx) {
+  const r = strat.result, box = document.getElementById("ledger");
+  if (!r || !box) return;
+  const capital = strat.capital ?? (strat.capital = loadCapital());
+  const ledger = quarterLedger(r, capital);
+  if (idx == null || idx < 0 || idx >= ledger.length) idx = ledger.length - 1;
+  strat.ledgerIdx = idx;
+  const L = ledger[idx], q = L.q;
+  const pct = (v) => (Math.abs(v || 0) < 0.0005 ? "–" : fmtPct(v, 1));  // arrotondamenti: -0,0% -> "–"
+  box.innerHTML = `
+    <div class="ledger-tools">
+      <label>Capitale iniziale <span class="with-unit"><input id="ledger-capital" type="number" min="100" step="1000" value="${capital}"><em>USD</em></span></label>
+      <div class="ledger-nav">
+        <button type="button" id="ledger-prev" ${idx === 0 ? "disabled" : ""} aria-label="Trimestre precedente">◀</button>
+        <select id="ledger-q">${ledger.map((x, i) => `<option value="${i}" ${i === idx ? "selected" : ""}>${quarterLabel(x.q.date)}</option>`).join("")}</select>
+        <button type="button" id="ledger-next" ${idx === ledger.length - 1 ? "disabled" : ""} aria-label="Trimestre successivo">▶</button>
+      </div>
+    </div>
+    <div class="ledger-summary">
+      <span>Valore a inizio trimestre <strong>${fmtUsd(L.valueStart)}</strong></span>
+      <span>Rendimento <strong class="${cls(q.return)}">${fmtSigned(q.return)}</strong> <span class="hint">(S&amp;P 500 ${fmtSigned(q.benchmark)})</span></span>
+      <span>Costi <strong>${fmtUsd(L.costs)}</strong></span>
+      <span>Valore a fine trimestre <strong>${fmtUsd(L.valueEnd)}</strong></span>
+    </div>
+    <div class="table-wrap"><table class="ledger">
+      <thead><tr><th>Titolo</th><th>Azione</th><th class="num">Peso prima</th><th class="num">Peso dopo</th>
+        <th class="num">Valore prima</th><th class="num">Compra / vendi</th><th class="num">Valore dopo</th>
+        <th class="num">Rend. nel trimestre</th><th class="num">Valore a fine trim.</th></tr></thead>
+      <tbody>${L.rows.map((x) => `<tr>
+        <td><button type="button" class="ticker-link" data-ticker="${esc(x.ticker)}">${esc(x.ticker)}</button>
+          <span class="co-name" title="${esc(companyName(x.ticker))}">${esc(companyName(x.ticker))}</span></td>
+        <td><span class="act act-${x.action.split(" ")[0].toLowerCase()}">${x.action}</span></td>
+        <td class="num">${pct(x.before)}</td><td class="num"><strong>${pct(x.after)}</strong></td>
+        <td class="num">${x.before ? fmtUsd(x.valueBefore) : "–"}</td>
+        <td class="num">${fmtUsdSigned(x.trade)}</td>
+        <td class="num">${x.after ? fmtUsd(x.valueAfter) : "–"}</td>
+        <td class="num ${cls(x.ret)}">${x.ret == null ? "–" : fmtSigned(x.ret)}</td>
+        <td class="num">${x.after ? fmtUsd(x.valueEnd) : "–"}</td></tr>`).join("")}
+      <tr class="cash-row"><td>Liquidità</td><td></td><td class="num">${pct(L.cashBefore / L.valueStart)}</td>
+        <td class="num"><strong>${pct(1 - q.invested)}</strong></td><td class="num">${L.cashBefore >= 0.5 ? fmtUsd(L.cashBefore) : "–"}</td>
+        <td class="num">${fmtUsdSigned(L.cashAfter - L.cashBefore)}</td><td class="num">${L.cashAfter >= 0.5 ? fmtUsd(L.cashAfter) : "–"}</td>
+        <td class="num"></td><td class="num">${L.cashEnd >= 0.5 ? fmtUsd(L.cashEnd) : "–"}</td></tr>
+      </tbody>
+      <tfoot><tr><td>Totale</td><td></td><td class="num">100%</td><td class="num">100%</td><td class="num">${fmtUsd(L.valueStart)}</td>
+        <td class="num">costi ${fmtUsd(L.costs)}</td><td class="num">${fmtUsd(L.valueStart)}</td>
+        <td class="num ${cls(q.return)}">${fmtSigned(q.return)}</td><td class="num"><strong>${fmtUsd(L.valueEnd)}</strong></td></tr></tfoot>
+    </table></div>
+    <p class="hint">Peso prima: peso raggiunto a fine trimestre precedente, dopo il movimento dei prezzi. Peso dopo: peso deciso
+      dalla strategia a inizio trimestre. Il valore a fine trimestre è al lordo dei costi, che sono sottratti nel totale.
+      Importi teorici: nessun lotto minimo di acquisto.</p>`;
+
+  box.querySelector("#ledger-q").addEventListener("change", (e) => renderLedger(Number(e.target.value)));
+  box.querySelector("#ledger-prev").addEventListener("click", () => renderLedger(idx - 1));
+  box.querySelector("#ledger-next").addEventListener("click", () => renderLedger(idx + 1));
+  box.querySelector("#ledger-capital").addEventListener("change", (e) => {
+    const v = Number(e.target.value);
+    if (v > 0) {
+      strat.capital = v;
+      try { localStorage.setItem("vit-bt-capital", String(v)); } catch { /* ignora */ }
+      renderLedger(idx);
+    }
+  });
+  box.querySelectorAll(".ticker-link").forEach((b) => b.addEventListener("click", () => showHolding(b.dataset.ticker)));
+}
+
+function quarterLabel(iso) {
+  const [y, m] = iso.split("-").map(Number);
+  return `${Math.floor((m - 1) / 3) + 1}° trimestre ${y}`;
+}
+
 // ---------------------------------------------------------------- init
-fillSettingsForm();
 loadUniverses();
 // Indirizzi diretti: #bilancio/KO, #prezzi/KO, #analisi/KO
 const HASH_VIEWS = { bilancio: (t) => runStatements(t), prezzi: (t) => runPrices(t), analisi: (t) => runAnalyze(t) };
 function openFromHash() {
-  const [view, ticker] = decodeURIComponent(location.hash.slice(1)).split("/");
+  const [view, ticker, extra] = decodeURIComponent(location.hash.slice(1)).split("/");
+  if (view === "strategie") {
+    strat.pendingHolding = extra ? extra.toUpperCase() : null;
+    showTab("strategies"); openStrategies(Number(ticker) || null); return true;
+  }
   if (HASH_VIEWS[view] && ticker) { HASH_VIEWS[view](ticker); return true; }
   return false;
 }
@@ -767,5 +1317,7 @@ document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () 
   if (t.dataset.tab === "statements" && tk && (!stData || stData.ticker !== resolveTicker(tk))) runStatements(tk);
   if (t.dataset.tab === "prices" && tk && pxState.ticker !== resolveTicker(tk)) runPrices(tk);
   if (t.dataset.tab === "prices" && pxState.data) setTimeout(renderPrices, 0); // ridisegna alla larghezza visibile
+  if (t.dataset.tab === "strategies") openStrategies();
 }));
 try { const t = localStorage.getItem("vit-tab"); if (t && document.getElementById("tab-" + t)) showTab(t); } catch { /* ignora */ }
+if (document.getElementById("tab-strategies").classList.contains("active")) openStrategies();

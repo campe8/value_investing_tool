@@ -20,8 +20,7 @@
     <button class="tab" data-tab="statements">Bilancio</button>
     <button class="tab" data-tab="prices">Storico prezzi</button>
     <button class="tab" data-tab="screen">Screener</button>
-    <button class="tab" data-tab="portfolio">Portafoglio</button>
-    <button class="tab" data-tab="settings">Parametri</button>
+    <button class="tab" data-tab="strategies">Strategie</button>
     <button class="tab" data-tab="method">Metodo</button>
   </nav>
 </header>
@@ -91,71 +90,20 @@
     <div id="screen-result"></div>
   </section>
 
-  <!-- PORTAFOGLIO -->
-  <section id="tab-portfolio" class="panel">
-    <form id="portfolio-form" class="card form-grid">
-      <label>Capitale
-        <input id="pf-capital" type="number" min="100" step="100" value="10000">
-      </label>
-      <label>Valuta
-        <select id="pf-currency"><option>EUR</option><option>USD</option><option>CHF</option><option>GBP</option></select>
-      </label>
-      <label>Universo
-        <select id="pf-universe"></select>
-      </label>
-      <label>N° massimo titoli
-        <input id="pf-maxpos" type="number" min="1" max="30" value="10">
-      </label>
-      <label>Peso max per titolo (%)
-        <input id="pf-maxw" type="number" min="5" max="100" value="20">
-      </label>
-      <label>Peso max per settore (%)
-        <input id="pf-maxs" type="number" min="10" max="100" value="35">
-      </label>
-      <label class="wide">Ticker aggiuntivi
-        <input id="pf-tickers" placeholder="es. MSFT, RACE.MI">
-      </label>
-      <button type="submit" class="primary">Costruisci portafoglio</button>
-    </form>
-    <div id="portfolio-result"></div>
-  </section>
-
-  <!-- PARAMETRI -->
-  <section id="tab-settings" class="panel">
-    <div class="card">
-      <h2>Parametri di valutazione</h2>
-      <p class="hint">Valgono per analisi, screener e portafoglio. Sono salvati nel browser.</p>
-      <form id="settings-form" class="form-grid">
-        <label>Rendimento annuo minimo richiesto (%)
-          <input name="target_return" type="number" step="0.5" min="0" max="50">
-          <small>Obiettivo per il giudizio "COMPRA". 20% è molto ambizioso: pochi titoli lo superano.</small>
-        </label>
-        <label>Margine di sicurezza minimo (%)
-          <input name="min_margin_of_safety" type="number" step="1" min="0" max="90">
-          <small>Sconto richiesto sul valore intrinseco (Graham: 33%).</small>
-        </label>
-        <label>Tasso di sconto (%)
-          <input name="discount_rate" type="number" step="0.5" min="4" max="25">
-          <small>Usato per il valore intrinseco (DCF).</small>
-        </label>
-        <label>Crescita massima ipotizzata (%)
-          <input name="max_growth" type="number" step="0.5" min="0" max="40">
-          <small>Tetto prudenziale alla crescita storica.</small>
-        </label>
-        <label>Crescita perpetua (%)
-          <input name="terminal_growth" type="number" step="0.5" min="0" max="5">
-        </label>
-        <label>Multiplo di uscita (x owner earnings)
-          <input name="exit_multiple" type="number" step="1" min="5" max="40">
-          <small>Prezzo di rivendita ipotizzato a fine orizzonte (10 anni).</small>
-        </label>
-        <div class="actions wide">
-          <button type="submit" class="primary">Salva</button>
-          <button type="button" id="settings-reset">Ripristina predefiniti</button>
-          <span id="settings-saved" class="hint"></span>
-        </div>
-      </form>
+  <!-- STRATEGIE -->
+  <section id="tab-strategies" class="panel">
+    <div class="section-head">
+      <div>
+        <h2>Strategie</h2>
+        <p class="hint">Una strategia sceglie i titoli con regole e parametri. Il backtest la prova sul passato: a ogni
+          data x valuta le aziende con i bilanci del periodo [x − T1, x] noti in quel momento e il prezzo di x, poi
+          verifica il risultato sui prezzi da x a x + T2, ribilanciando il portafoglio ogni trimestre.</p>
+      </div>
+      <button type="button" id="strat-new" class="primary">+ Nuova strategia</button>
     </div>
+    <div id="strat-list"></div>
+    <div id="strat-editor"></div>
+    <div id="strat-result"></div>
   </section>
 
   <!-- METODO -->
@@ -175,11 +123,20 @@
         <li><span class="badge v-VALUE-SPECULATIVO">VALUE SPECULATIVO</span> molto economica ma di qualità mediocre (le "cicche di sigaro" di Graham).</li>
         <li><span class="badge v-EVITA">EVITA</span> non soddisfa i criteri.</li>
       </ul>
-      <h3>Il portafoglio</h3>
-      <p>Si scelgono i titoli con giudizio COMPRA, ordinati per rendimento atteso × qualità, con tetti per titolo e per settore. Se pochi titoli sono convenienti, il resto rimane <strong>liquido</strong>: comprare a prezzi sbagliati per "essere investiti" è l'errore che Buffett e Munger evitano.</p>
+      <h3>Le strategie</h3>
+      <p>Nella scheda <strong>Strategie</strong> si definiscono regole di scelta dei titoli con i loro parametri e limiti
+        (numero di titoli, peso massimo, settori, capitalizzazione) e si provano sul passato. Il backtest usa i bilanci
+        depositati alla SEC (società USA, dal 2009) e, a ogni trimestre, solo le aziende che erano nell'S&amp;P 500 in quel
+        momento, così il risultato non è gonfiato da chi sappiamo essere sopravvissuto. Se pochi titoli superano i
+        criteri, il resto rimane <strong>liquido</strong>: comprare a prezzi sbagliati per "essere investiti" è l'errore
+        che Buffett e Munger evitano.</p>
+      <p>Giudizio sul rendimento annuo: <span class="badge r-scarso">scarso</span> sotto il 10%,
+        <span class="badge r-buono">buono</span> 10–15%, <span class="badge r-ottimo">ottimo</span> 15–20%,
+        <span class="badge r-eccellente">eccellente</span> oltre il 20%.</p>
       <h3>Limiti da conoscere</h3>
       <ul>
-        <li>I dati gratuiti di Yahoo Finance coprono circa 4–5 anni di bilanci, mentre Graham e Buffett ne esaminavano 10 o più.</li>
+        <li>Per le società USA i bilanci SEC coprono dal 2009 circa; per le altre i dati gratuiti di Yahoo Finance coprono solo 4–5 anni, mentre Graham e Buffett ne esaminavano 10 o più.</li>
+        <li>Nei backtest mancano circa due terzi delle aziende uscite dall'S&amp;P 500 (soprattutto acquisite o fallite), perché i loro prezzi non sono più disponibili gratuitamente.</li>
         <li>Nessun modello misura il management, il vantaggio competitivo o il tuo cerchio di competenza: per questo ogni analisi include le domande qualitative.</li>
         <li>Un rendimento del 20% annuo è stato raggiunto da pochissimi investitori nella storia. Il tool cerca le opportunità migliori, ma non può garantire risultati.</li>
       </ul>
@@ -188,7 +145,7 @@
   </section>
 </main>
 
-<footer>Dati: Yahoo Finance (possono contenere errori o ritardi). Non è consulenza finanziaria.</footer>
+<footer>Dati: Yahoo Finance, SEC EDGAR, Wikipedia (possono contenere errori o ritardi). Non è consulenza finanziaria.</footer>
 <script src="app.js"></script>
 </body>
 </html>

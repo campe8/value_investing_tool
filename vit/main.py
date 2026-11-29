@@ -7,7 +7,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+import threading
 from pathlib import Path
+from dataclasses import asdict
 from datetime import date
 from typing import Literal, Optional
 
@@ -18,7 +20,6 @@ from pydantic import BaseModel, Field
 
 from . import data_provider, db, views
 from .analysis import Settings, analyze
-from .portfolio import build_portfolio
 from .universes import UNIVERSES
 
 
@@ -69,12 +70,33 @@ class ScreenIn(BaseModel):
     refresh: bool = False
 
 
-class PortfolioIn(ScreenIn):
-    capital: float = Field(10000, gt=0)
-    base_currency: str = "EUR"
-    max_positions: int = Field(10, ge=1, le=30)
-    max_weight: float = Field(0.20, gt=0, le=1)
-    max_sector: float = Field(0.35, gt=0, le=1)
+class StrategyIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    type: str = "giudizio_tool"
+    params: dict[str, float] = {}
+    limits: dict = {}
+    t1_years: float = Field(5, ge=1, le=10, description="anni di bilanci analizzati: [x - T1, x]")
+    t2_years: float = Field(3, ge=0.5, le=10, description="anni di test sui prezzi: [x, x + T2]")
+    start_date: date = date(2012, 1, 1)
+    end_date: Optional[date] = None
+    cost: float = Field(0.001, ge=0, le=0.02)
+    notes: Optional[str] = Field(None, max_length=2000)
+
+    def validated(self) -> dict:
+        from .strategies import STRATEGIES, Limits
+
+        if self.type not in STRATEGIES:
+            raise HTTPException(422, f"Tipo di strategia sconosciuto: {self.type}")
+        try:
+            params = STRATEGIES[self.type].resolve(self.params)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        end = self.end_date or date.today()
+        if self.start_date < date(2009, 1, 1):
+            raise HTTPException(422, "I bilanci SEC partono dal 2009: scegliere un inizio dal 2009 in poi")
+        if (end - self.start_date).days < 365.25 * (self.t2_years + 0.25):
+            raise HTTPException(422, "Il periodo del backtest deve essere più lungo della finestra di test T2")
+        return self.model_dump() | {"params": params, "limits": Limits.from_dict(self.limits).to_dict()}
 
 
 def _analyze_ticker(ticker: str, s: Settings, refresh: bool = False) -> dict:
@@ -150,7 +172,7 @@ def prices(ticker: str, start: Optional[date] = None, end: Optional[date] = None
     except data_provider.DataError as e:
         raise HTTPException(404, str(e))
     co = db.get_company(ticker.strip().upper()) or {}
-    return {"ticker": ticker.strip().upper(), "currency": co.get("currency"), "interval": interval,
+    return {"ticker": ticker.strip().upper(), "name": co.get("name"), "currency": co.get("currency"), "interval": interval,
             "updated": co["prices_updated_at"].isoformat(timespec="seconds") if co.get("prices_updated_at") else None,
             "prices": rows}
 
@@ -191,14 +213,88 @@ def screen(req: ScreenIn):
     return {"results": slim, "errors": errors}
 
 
-@app.post("/api/portfolio")
-def portfolio(req: PortfolioIn):
-    results = [r for r in _screen(req) if "error" not in r]
+# --- Strategie e backtest ----------------------------------------------------
+
+@app.get("/api/strategy-types")
+def strategy_types():
+    """Tipi di strategia disponibili, con parametri, limiti e valori predefiniti (per il modulo "Nuova strategia")."""
+    from .strategies import REBALANCES, SECTORS, STRATEGIES, WEIGHTINGS, Limits
+
+    return {
+        "weightings": WEIGHTINGS, "rebalances": REBALANCES,
+        "types": [{"id": s.id, "name": s.name, "description": s.description, "params": [asdict(p) for p in s.params]}
+                  for s in STRATEGIES.values()],
+        "limits": Limits().to_dict(), "sectors": SECTORS,
+        "defaults": {"t1_years": 5, "t2_years": 3, "start_date": "2012-01-01", "cost": 0.001},
+    }
+
+
+def _strategy_or_404(sid: int) -> dict:
+    row = db.get_strategy(sid)
+    if row is None:
+        raise HTTPException(404, f"Strategia {sid} non trovata")
+    return row
+
+
+@app.get("/api/strategies")
+def strategies_list():
+    return db.list_strategies()
+
+
+@app.post("/api/strategies")
+def strategies_create(req: StrategyIn):
+    return db.get_strategy(db.save_strategy(req.validated()))
+
+
+@app.put("/api/strategies/{sid}")
+def strategies_update(sid: int, req: StrategyIn):
+    _strategy_or_404(sid)
+    return db.get_strategy(db.save_strategy(req.validated(), sid))
+
+
+@app.delete("/api/strategies/{sid}")
+def strategies_delete(sid: int):
+    if not db.delete_strategy(sid):
+        raise HTTPException(404, f"Strategia {sid} non trovata")
+    return {"deleted": sid}
+
+
+_dataset_lock = threading.Lock()  # un solo calcolo del pacchetto dati alla volta
+
+
+@app.post("/api/strategies/{sid}/backtest")
+def strategies_backtest(sid: int):
+    """Esegue il backtest della strategia (la prima volta per un nuovo periodo/T1 serve circa un minuto)."""
+    from . import backtest
+    from .strategies import Limits
+
+    st = _strategy_or_404(sid)
+    cfg = backtest.Config(start=st["start_date"], end=st["end_date"] or date.today(), t1_years=st["t1_years"],
+                          t2_years=st["t2_years"], cost=st["cost"])
     try:
-        return build_portfolio(results, req.capital, req.base_currency.upper(), data_provider.fx_rate,
-                               req.max_positions, req.max_weight, req.max_sector)
-    except data_provider.DataError as e:
-        raise HTTPException(502, str(e))
+        with _dataset_lock:
+            ds, _ = backtest.load_dataset(backtest.HISTORICAL_SP500, cfg)
+        return _with_names(backtest.run(st["type"], st["params"], ds, cfg, Limits.from_dict(st["limits"]),
+                                        strategy_ref=sid))
+    except (ValueError, RuntimeError) as e:
+        raise HTTPException(422, str(e))
+
+
+@app.get("/api/strategies/{sid}/backtest")
+def strategies_last_backtest(sid: int):
+    _strategy_or_404(sid)
+    run = db.latest_backtest(sid)
+    if run is None:
+        raise HTTPException(404, "Nessun backtest eseguito per questa strategia")
+    return _with_names(run | {"limits": (run["config"] or {}).get("limits")})
+
+
+def _with_names(result: dict) -> dict:
+    """Aggiunge i nomi delle aziende detenute nel backtest (anche quelle uscite dall'indice)."""
+    held = sorted({h["ticker"] for q in result.get("quarters", []) for h in q.get("holdings", [])})
+    with db._conn() as c:
+        rows = c.execute("SELECT ticker, name FROM companies WHERE ticker = ANY(%s)", (held,)).fetchall()
+    return result | {"names": {r["ticker"]: r["name"] for r in rows}}
 
 
 FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
