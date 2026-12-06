@@ -74,6 +74,20 @@ class ScreenIn(BaseModel):
     refresh: bool = False
 
 
+class RangeIn(BaseModel):
+    min: float
+    max: float
+    step: float = Field(..., gt=0)
+
+
+class SearchIn(BaseModel):
+    """Parametri da ottimizzare (gli altri restano ai valori di `params`) e opzioni della ricerca."""
+    ranges: dict[str, RangeIn] = {}
+    objective: str = "window_median"
+    train_fraction: float = Field(0.7, ge=0.3, le=0.9)
+    max_evals: int = Field(200, ge=1, le=2000)
+
+
 class StrategyIn(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     type: str = "giudizio_tool"
@@ -85,6 +99,7 @@ class StrategyIn(BaseModel):
     end_date: Optional[date] = None
     cost: float = Field(0.001, ge=0, le=0.02)
     notes: Optional[str] = Field(None, max_length=2000)
+    search: Optional[SearchIn] = None
 
     def validated(self) -> dict:
         from .strategies import STRATEGIES, Limits
@@ -100,7 +115,12 @@ class StrategyIn(BaseModel):
             raise HTTPException(422, "I bilanci SEC partono dal 2009: scegliere un inizio dal 2009 in poi")
         if (end - self.start_date).days < 365.25 * (self.t2_years + 0.25):
             raise HTTPException(422, "Il periodo del backtest deve essere più lungo della finestra di test T2")
-        return self.model_dump() | {"params": params, "limits": Limits.from_dict(self.limits).to_dict()}
+        out = self.model_dump() | {"params": params, "limits": Limits.from_dict(self.limits).to_dict()}
+        if not (self.search and self.search.ranges):
+            out["search"] = None
+        else:
+            _optimize_spec(out)  # controlla intervalli e opzioni (errore 422 se non validi)
+        return out
 
 
 def _analyze_ticker(ticker: str, s: Settings, refresh: bool = False) -> dict:
@@ -284,47 +304,41 @@ def strategies_backtest(sid: int):
         raise HTTPException(422, str(e))
 
 
-# --- Ottimizzazione dei parametri --------------------------------------------
+# --- Esecuzione di una strategia: backtest diretto oppure ottimizzazione + backtest ----------
 
-class RangeIn(BaseModel):
-    min: float
-    max: float
-    step: float = Field(..., gt=0)
+def _config_for(st: dict):
+    from . import backtest
 
-
-class OptimizeIn(BaseModel):
-    ranges: dict[str, RangeIn] = Field(..., description="parametri da ottimizzare; gli altri restano fissi")
-    objective: str = "window_median"
-    train_fraction: float = Field(0.7, ge=0.3, le=0.9)
-    max_evals: int = Field(200, ge=1, le=2000)
+    return backtest.Config(start=st["start_date"], end=st["end_date"] or date.today(), t1_years=st["t1_years"],
+                           t2_years=st["t2_years"], cost=st["cost"])
 
 
-def _optimize_spec(st: dict, req: OptimizeIn):
-    from . import backtest, optimize
+def _optimize_spec(st: dict):
+    """Spec dell'ottimizzazione a partire da una strategia (salvata o appena compilata) con `search`."""
+    from . import optimize
     from .strategies import Limits
 
-    cfg = backtest.Config(start=st["start_date"], end=st["end_date"] or date.today(), t1_years=st["t1_years"],
-                          t2_years=st["t2_years"], cost=st["cost"])
+    search = st.get("search") or {}
     try:
-        return optimize.Spec(strategy_id=st["type"], base_params=st["params"],
-                             ranges={k: v.model_dump() for k, v in req.ranges.items()},
-                             limits=Limits.from_dict(st["limits"]), cfg=cfg, objective=req.objective,
-                             train_fraction=req.train_fraction, max_evals=req.max_evals)
+        return optimize.Spec(strategy_id=st["type"], base_params=st["params"], ranges=search.get("ranges") or {},
+                             limits=Limits.from_dict(st["limits"]), cfg=_config_for(st),
+                             objective=search.get("objective", "window_median"),
+                             train_fraction=search.get("train_fraction", 0.7), max_evals=search.get("max_evals", 200))
     except ValueError as e:
         raise HTTPException(422, str(e))
 
 
-@app.post("/api/strategies/{sid}/optimize/preview")
-def optimize_preview(sid: int, req: OptimizeIn):
-    """Numero di combinazioni, quante verranno provate, date di addestramento e verifica."""
+@app.post("/api/optimize/preview")
+def optimize_preview(req: StrategyIn):
+    """Per il modulo della strategia: combinazioni, tempo stimato, date di addestramento e verifica."""
     from . import optimize
 
-    st = _strategy_or_404(sid)
-    spec = _optimize_spec(st, req)
-    total = optimize.grid_size(spec.values)
+    st = req.validated()
+    spec = _optimize_spec(st)
+    total = optimize.grid_size(spec.values) if spec.values else 0
     planned = total if total <= spec.max_evals else spec.max_evals + max(10, spec.max_evals // 4)
     workers = optimize.default_workers()
-    minutes = planned / (workers * optimize.COMBOS_PER_MIN_PER_WORKER) + 0.5  # + avvio dei processi
+    minutes = planned / (workers * optimize.COMBOS_PER_MIN_PER_WORKER) + 0.5 if planned else 0  # + avvio
     return {"grid_size": total, "planned": planned, "exhaustive": total <= spec.max_evals,
             "workers": workers, "free_memory_mb": optimize.available_memory_mb(), "minutes": minutes,
             "split_date": optimize.split_date(spec.cfg.start, spec.cfg.end, spec.train_fraction).isoformat(),
@@ -332,27 +346,48 @@ def optimize_preview(sid: int, req: OptimizeIn):
             "values": spec.values, "objectives": optimize.OBJECTIVES}
 
 
-@app.post("/api/strategies/{sid}/optimize")
-def optimize_start(sid: int, req: OptimizeIn):
-    """Avvia l'ottimizzazione in background; l'avanzamento si legge con GET /api/optimizations/{id}."""
+@app.post("/api/strategies/{sid}/run")
+def strategies_run(sid: int):
+    """Esegue la strategia salvata.
+
+    Se ha parametri da ottimizzare avvia l'ottimizzazione in background (avanzamento con
+    GET /api/optimizations/{id}); a fine ricerca la strategia riceve i parametri migliori e parte
+    il backtest completo. Altrimenti esegue subito il backtest con i parametri fissati.
+    """
     from . import optimize
 
     st = _strategy_or_404(sid)
-    if not req.ranges:
-        raise HTTPException(422, "Scegliere almeno un parametro da ottimizzare")
-    spec = _optimize_spec(st, req)
+    if not (st.get("search") or {}).get("ranges"):
+        return {"backtest": strategies_backtest(sid)}
+    spec = _optimize_spec(st)
     if optimize.is_running():
         raise HTTPException(409, "È già in corso un'altra ottimizzazione: attendere che finisca o annullarla")
-    oid = db.create_optimization(sid, req.model_dump() | {"base_params": st["params"], "limits": st["limits"],
-                                                          "t1_years": st["t1_years"], "t2_years": st["t2_years"],
-                                                          "start_date": st["start_date"].isoformat(),
-                                                          "end_date": spec.cfg.end.isoformat(), "values": spec.values})
+    oid = db.create_optimization(sid, st["search"] | {"base_params": st["params"], "limits": st["limits"],
+                                                      "t1_years": st["t1_years"], "t2_years": st["t2_years"],
+                                                      "start_date": st["start_date"].isoformat(),
+                                                      "end_date": spec.cfg.end.isoformat(), "values": spec.values})
+
+    def finalize(result: dict) -> dict:
+        """Parametri migliori nella strategia e backtest completo con quei parametri."""
+        from . import backtest
+        from .strategies import Limits
+
+        current = db.get_strategy(sid)
+        data = {k: current[k] for k in db.STRATEGY_FIELDS} | {"params": result["best_params"]}
+        db.save_strategy(data, sid)
+        cfg = _config_for(current)
+        with _dataset_lock:
+            ds, _ = backtest.load_dataset(backtest.HISTORICAL_SP500, cfg)
+        run = backtest.run(current["type"], result["best_params"], ds, cfg, Limits.from_dict(current["limits"]),
+                           strategy_ref=sid, extra_config={"optimization_id": oid, "split_date": result["split_date"]})
+        return {"backtest_id": run["id"]}
+
     try:
-        optimize.start(oid, spec, _dataset_lock)
+        optimize.start(oid, spec, _dataset_lock, on_complete=finalize)
     except RuntimeError as e:
         db.update_optimization(oid, status="errore", error=str(e), finished=True)
         raise HTTPException(409, str(e))
-    return _optimization_out(db.get_optimization(oid))
+    return {"optimization": _optimization_out(db.get_optimization(oid))}
 
 
 def _optimization_out(row: dict) -> dict:
@@ -387,13 +422,12 @@ def optimization_cancel(oid: int):
 
 class ApplyIn(BaseModel):
     rank: int = Field(0, ge=0, le=9, description="0 = la migliore, 1 = la seconda, ...")
-    as_new: bool = True
     name: Optional[str] = Field(None, max_length=80)
 
 
 @app.post("/api/optimizations/{oid}/apply")
 def optimization_apply(oid: int, req: ApplyIn):
-    """Usa i parametri di una combinazione: come nuova strategia o al posto di quelli della strategia."""
+    """Crea una nuova strategia (con parametri fissi) da una delle 10 migliori combinazioni."""
     row = db.get_optimization(oid)
     if row is None or row["status"] != "completata":
         raise HTTPException(409, "Ottimizzazione non completata")
@@ -402,21 +436,26 @@ def optimization_apply(oid: int, req: ApplyIn):
     if req.rank >= len(top):
         raise HTTPException(422, "Combinazione non presente")
     params = st["params"] | row["spec"]["base_params"] | top[req.rank]["combo"]
-    data = {k: st[k] for k in db.STRATEGY_FIELDS} | {"params": params}
-    if req.as_new:
-        data["name"] = (req.name or f"{st['name']} – ottimizzata")[:80]
-        data["notes"] = f"Parametri dall'ottimizzazione n. {oid} (combinazione n. {req.rank + 1})."
-        return db.get_strategy(db.save_strategy(data))
-    return db.get_strategy(db.save_strategy(data, st["id"]))
+    data = {k: st[k] for k in db.STRATEGY_FIELDS} | {"params": params, "search": None}
+    data["name"] = (req.name or f"{st['name']} – combinazione {req.rank + 1}")[:80]
+    data["notes"] = f"Parametri fissi dalla combinazione n. {req.rank + 1} dell'ottimizzazione n. {oid}."
+    return db.get_strategy(db.save_strategy(data))
 
 
 @app.get("/api/strategies/{sid}/backtest")
 def strategies_last_backtest(sid: int):
+    """Ultimo backtest della strategia; se nasce da un'ottimizzazione, ne include il risultato."""
     _strategy_or_404(sid)
     run = db.latest_backtest(sid)
     if run is None:
         raise HTTPException(404, "Nessun backtest eseguito per questa strategia")
-    return _with_names(run | {"limits": (run["config"] or {}).get("limits")})
+    out = run | {"limits": (run["config"] or {}).get("limits")}
+    oid = (run["config"] or {}).get("optimization_id")
+    if oid:
+        o = db.get_optimization(oid)
+        if o and o["status"] == "completata":
+            out["optimization"] = {"id": oid, "spec": o["spec"], "result": o["result"]}
+    return _with_names(out)
 
 
 def _with_names(result: dict) -> dict:

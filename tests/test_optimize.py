@@ -73,3 +73,17 @@ def test_spec_validation():
         optimize.Spec("giudizio_tool", {}, {}, Limits(), cfg, objective="boh")
     with pytest.raises(ValueError):
         optimize.Spec("giudizio_tool", {}, {}, Limits(), cfg, train_fraction=0.95)
+
+
+def test_strategy_search_validation():
+    from fastapi import HTTPException
+
+    from vit.main import StrategyIn
+
+    base = {"name": "x", "t1_years": 5, "t2_years": 3, "start_date": "2012-01-01", "end_date": "2020-01-01"}
+    assert StrategyIn(**base).validated()["search"] is None  # tutti i parametri fissi
+    assert StrategyIn(**base, search={"ranges": {}}).validated()["search"] is None
+    ok = StrategyIn(**base, search={"ranges": {"target_return": {"min": 0.1, "max": 0.2, "step": 0.05}}}).validated()
+    assert ok["search"]["ranges"]["target_return"]["step"] == 0.05
+    with pytest.raises(HTTPException):  # intervallo non valido
+        StrategyIn(**base, search={"ranges": {"target_return": {"min": 0.3, "max": 0.2, "step": 0.05}}}).validated()

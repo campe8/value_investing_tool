@@ -140,6 +140,8 @@ CREATE TABLE IF NOT EXISTS ottimizzazioni (
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     finished_at  TIMESTAMPTZ
 );
+-- Parametri da ottimizzare e opzioni della ricerca (NULL = parametri tutti fissi)
+ALTER TABLE strategie ADD COLUMN IF NOT EXISTS search JSONB;
 -- Aziende presenti solo per i backtest (es. uscite dall'S&P 500): non compaiono nell'interfaccia
 ALTER TABLE companies ADD COLUMN IF NOT EXISTS historical_only BOOLEAN NOT NULL DEFAULT false;
 -- Composizione storica dell'S&P 500 (fonte: Wikipedia)
@@ -493,7 +495,7 @@ def save_backtest(strategy: str, params: dict, universe: Optional[str], config: 
 # --- Strategie salvate -------------------------------------------------------
 
 STRATEGY_FIELDS = ["name", "type", "params", "limits", "t1_years", "t2_years", "start_date", "end_date", "cost",
-                   "notes"]
+                   "notes", "search"]
 
 
 def list_strategies() -> list[dict]:
@@ -519,7 +521,8 @@ def save_strategy(data: dict, sid: Optional[int] = None) -> int:
     """Crea (sid None) o aggiorna una strategia. KeyError se `sid` non esiste."""
     from psycopg.types.json import Jsonb
 
-    vals = [Jsonb(data[k]) if k in ("params", "limits") else data.get(k) for k in STRATEGY_FIELDS]
+    vals = [Jsonb(data[k]) if k in ("params", "limits") or (k == "search" and data.get(k)) else data.get(k)
+            for k in STRATEGY_FIELDS]
     with _conn() as c:
         if sid is None:
             return c.execute(f"INSERT INTO strategie ({', '.join(STRATEGY_FIELDS)}) VALUES "
@@ -567,7 +570,7 @@ def mark_interrupted_optimizations() -> None:
     """All'avvio del server: le ottimizzazioni rimaste "in corso" si sono interrotte con il server precedente."""
     with _conn() as c:
         c.execute("UPDATE ottimizzazioni SET status = 'interrotta', finished_at = now() "
-                  "WHERE status IN ('in attesa', 'preparazione', 'in corso')")
+                  "WHERE status IN ('in attesa', 'preparazione', 'in corso', 'backtest finale')")
 
 
 def get_optimization(oid: int) -> Optional[dict]:

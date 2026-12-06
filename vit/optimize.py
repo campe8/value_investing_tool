@@ -219,7 +219,11 @@ def optimize(spec: Spec, ds_path, workers: Optional[int] = None,
              cancelled: Callable[[], bool] = lambda: False) -> dict:
     """Esegue la ricerca e restituisce il risultato (combinazione migliore, classifica, sensibilità)."""
     rng = random.Random(spec.seed)
-    base = STRATEGIES[spec.strategy_id].resolve(spec.base_params)
+    strategy = STRATEGIES[spec.strategy_id]
+    base = strategy.resolve(spec.base_params)
+    # Termine di paragone: parametri predefiniti del tool per quelli ottimizzati, gli altri come impostati
+    defaults = {p.name: p.default for p in strategy.params}
+    reference = base | {n: defaults[n] for n in spec.values}
     split = split_date(spec.cfg.start, spec.cfg.end, spec.train_fraction)
     total_grid = grid_size(spec.values)
     combos = initial_combos(spec.values, spec.max_evals, rng)
@@ -248,7 +252,7 @@ def optimize(spec: Spec, ds_path, workers: Optional[int] = None,
             return True
 
         # Termine di paragone: i parametri attuali della strategia, sugli stessi periodi
-        baseline = _evaluate_local(spec, base, split, ds_path) if cancelled() is False else None
+        baseline = _evaluate_local(spec, reference, split, ds_path) if cancelled() is False else None
         ok = run_batch(combos)
         # Affinamento: vicini delle migliori combinazioni non ancora provati
         while ok and refine_budget > 0:
@@ -291,7 +295,7 @@ def optimize(spec: Spec, ds_path, workers: Optional[int] = None,
         "split_date": split.isoformat(), "objective": spec.objective,
         "stability": {"neighbours": len(nb_scores), "mean": sum(nb_scores) / len(nb_scores) if nb_scores else None},
         "sensitivity": sensitivity,
-        "baseline": base,
+        "baseline": reference,
         "baseline_result": baseline,
     }
 
@@ -338,8 +342,10 @@ def cancel(job_id: int) -> bool:
     return False
 
 
-def start(job_id: int, spec: Spec, dataset_lock: threading.Lock) -> None:
-    """Avvia l'ottimizzazione in un thread del server; stato e risultato finiscono nel DB."""
+def start(job_id: int, spec: Spec, dataset_lock: threading.Lock,
+          on_complete: Optional[Callable[[dict], dict]] = None) -> None:
+    """Avvia l'ottimizzazione in un thread del server; stato e risultato finiscono nel DB.
+    `on_complete(result)` (es. backtest finale con i parametri migliori) aggiunge dati al risultato."""
     with _jobs_lock:
         if _running:
             raise RuntimeError("È già in corso un'altra ottimizzazione")
@@ -358,6 +364,9 @@ def start(job_id: int, spec: Spec, dataset_lock: threading.Lock) -> None:
                 _, path = backtest.load_dataset(backtest.HISTORICAL_SP500, spec.cfg)
             db.update_optimization(job_id, status="in corso")
             result = optimize(spec, path, progress=progress, cancelled=lambda: _running[job_id]["cancel"])
+            if on_complete:
+                db.update_optimization(job_id, status="backtest finale", result=result)
+                result |= on_complete(result)
             db.update_optimization(job_id, status="completata", result=result, finished=True)
         except InterruptedError:
             db.update_optimization(job_id, status="annullata", finished=True)

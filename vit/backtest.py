@@ -308,14 +308,14 @@ def _config_dict(ds: Dataset, cfg: Config) -> dict:
 
 
 def run(strategy_id: str, overrides: dict, ds: Dataset, cfg: Config, limits: Optional[Limits] = None,
-        save: bool = True, strategy_ref: Optional[int] = None) -> dict:
+        save: bool = True, strategy_ref: Optional[int] = None, extra_config: Optional[dict] = None) -> dict:
     """Esegue il backtest. `strategy_ref` collega il risultato a una strategia salvata (tabella `strategie`)."""
     strategy = STRATEGIES[strategy_id]
     params = strategy.resolve(overrides)
     limits = limits or Limits()
     result = simulate(strategy, params, ds, cfg, limits)
     result["params"], result["limits"] = params, limits.to_dict()
-    result["config"] = _config_dict(ds, cfg) | {"limits": limits.to_dict()}
+    result["config"] = _config_dict(ds, cfg) | {"limits": limits.to_dict()} | (extra_config or {})
     if save:
         result["id"] = db.save_backtest(strategy_id, params, ds.name, result["config"], result["metrics"],
                                         result["quarters"], strategy_ref)

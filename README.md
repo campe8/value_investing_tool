@@ -109,14 +109,15 @@ Wikipedia, comprese quelle poi uscite. Delle aziende uscite dal 2010 ne sono dis
 copertura media. Testare sulla lista di oggi (`--universe sp500`) gonfiava i risultati di circa
 4,5 punti l'anno. Il riferimento corretto è lo SPY, che è l'indice reale.
 
-**Ottimizzazione dei parametri.** Nella pagina di una strategia si scelgono i parametri da far variare
-(intervallo e passo), il criterio (predefinito: rendimento annuo mediano delle finestre T2) e la quota del
-periodo usata per l'addestramento (predefinita 70%). Il motore (`vit/optimize.py`) prova tutte le combinazioni
-se sono poche, altrimenti un campione casuale affinato intorno alle migliori; ognuna è un backtest completo.
-La combinazione migliore si sceglie solo sul periodo di **addestramento** e si giudica sul periodo di
-**verifica** (anni mai usati per scegliere), confrontandola con i parametri attuali: se in verifica fa
-peggio, il vantaggio è probabilmente un adattamento al passato. I processi in parallelo sono limitati dalla
-memoria libera (circa 260 MB ciascuno).
+**Ottimizzazione dei parametri.** Quando si imposta una strategia, ogni parametro può essere **fisso** oppure
+**da ottimizzare** (intervallo e passo); si scelgono anche il criterio (predefinito: rendimento annuo mediano
+delle finestre T2) e la quota del periodo usata per l'addestramento (predefinita 70%). Con "Ottimizza ed
+esegui backtest" il motore (`vit/optimize.py`) prova tutte le combinazioni se sono poche, altrimenti un
+campione casuale affinato intorno alle migliori; ognuna è un backtest completo. La combinazione migliore si
+sceglie solo sul periodo di **addestramento**, viene salvata nella strategia e si esegue il backtest completo;
+la pagina la confronta, nel periodo di **verifica** (anni mai usati per scegliere), con i parametri
+predefiniti del tool e con l'S&P 500. I processi in parallelo sono limitati dalla memoria libera
+(circa 260 MB ciascuno).
 
 **Velocità.** Fotografie delle aziende e rendimenti trimestrali sono salvati in `.cache/backtest/`
 (si rigenerano quando cambiano i dati); `backtest.run_many` prova più combinazioni di parametri in
