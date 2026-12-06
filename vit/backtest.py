@@ -108,7 +108,9 @@ class Dataset:
 def _data_stamp() -> str:
     """Impronta dei dati nel DB: cambia quando si scaricano prezzi, bilanci o composizione dell'indice."""
     with db._conn() as c:
-        r = c.execute("SELECT COUNT(*) n, MAX(prices_updated_at) p, MAX(sec_updated_at) s FROM companies").fetchone()
+        # Al giorno: aprire il grafico di un titolo aggiorna i suoi prezzi, ma non deve far ricalcolare tutto
+        r = c.execute("SELECT COUNT(*) n, MAX(prices_updated_at)::date p, MAX(sec_updated_at)::date s "
+                      "FROM companies").fetchone()
         m = c.execute("SELECT COUNT(*) n FROM sp500_modifiche").fetchone()
     return f"{r['n']}|{r['p']}|{r['s']}|{m['n']}"
 
@@ -214,7 +216,7 @@ _memory: dict[Path, Dataset] = {}  # pacchetti già caricati in questo processo 
 
 
 def _remember(path: Path, ds: Dataset) -> None:
-    if len(_memory) >= 3:
+    if len(_memory) >= 1:  # un solo pacchetto in memoria (circa 160 MB ciascuno)
         _memory.pop(next(iter(_memory)))
     _memory[path] = ds
 

@@ -26,6 +26,10 @@ from .universes import UNIVERSES
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    try:
+        db.mark_interrupted_optimizations()
+    except db.DatabaseError:
+        pass  # DB non raggiungibile: l'errore comparirà alla prima richiesta
     yield
     db.close()
 
@@ -278,6 +282,132 @@ def strategies_backtest(sid: int):
                                         strategy_ref=sid))
     except (ValueError, RuntimeError) as e:
         raise HTTPException(422, str(e))
+
+
+# --- Ottimizzazione dei parametri --------------------------------------------
+
+class RangeIn(BaseModel):
+    min: float
+    max: float
+    step: float = Field(..., gt=0)
+
+
+class OptimizeIn(BaseModel):
+    ranges: dict[str, RangeIn] = Field(..., description="parametri da ottimizzare; gli altri restano fissi")
+    objective: str = "window_median"
+    train_fraction: float = Field(0.7, ge=0.3, le=0.9)
+    max_evals: int = Field(200, ge=1, le=2000)
+
+
+def _optimize_spec(st: dict, req: OptimizeIn):
+    from . import backtest, optimize
+    from .strategies import Limits
+
+    cfg = backtest.Config(start=st["start_date"], end=st["end_date"] or date.today(), t1_years=st["t1_years"],
+                          t2_years=st["t2_years"], cost=st["cost"])
+    try:
+        return optimize.Spec(strategy_id=st["type"], base_params=st["params"],
+                             ranges={k: v.model_dump() for k, v in req.ranges.items()},
+                             limits=Limits.from_dict(st["limits"]), cfg=cfg, objective=req.objective,
+                             train_fraction=req.train_fraction, max_evals=req.max_evals)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+
+
+@app.post("/api/strategies/{sid}/optimize/preview")
+def optimize_preview(sid: int, req: OptimizeIn):
+    """Numero di combinazioni, quante verranno provate, date di addestramento e verifica."""
+    from . import optimize
+
+    st = _strategy_or_404(sid)
+    spec = _optimize_spec(st, req)
+    total = optimize.grid_size(spec.values)
+    planned = total if total <= spec.max_evals else spec.max_evals + max(10, spec.max_evals // 4)
+    workers = optimize.default_workers()
+    minutes = planned / (workers * optimize.COMBOS_PER_MIN_PER_WORKER) + 0.5  # + avvio dei processi
+    return {"grid_size": total, "planned": planned, "exhaustive": total <= spec.max_evals,
+            "workers": workers, "free_memory_mb": optimize.available_memory_mb(), "minutes": minutes,
+            "split_date": optimize.split_date(spec.cfg.start, spec.cfg.end, spec.train_fraction).isoformat(),
+            "start": spec.cfg.start.isoformat(), "end": spec.cfg.end.isoformat(),
+            "values": spec.values, "objectives": optimize.OBJECTIVES}
+
+
+@app.post("/api/strategies/{sid}/optimize")
+def optimize_start(sid: int, req: OptimizeIn):
+    """Avvia l'ottimizzazione in background; l'avanzamento si legge con GET /api/optimizations/{id}."""
+    from . import optimize
+
+    st = _strategy_or_404(sid)
+    if not req.ranges:
+        raise HTTPException(422, "Scegliere almeno un parametro da ottimizzare")
+    spec = _optimize_spec(st, req)
+    if optimize.is_running():
+        raise HTTPException(409, "È già in corso un'altra ottimizzazione: attendere che finisca o annullarla")
+    oid = db.create_optimization(sid, req.model_dump() | {"base_params": st["params"], "limits": st["limits"],
+                                                          "t1_years": st["t1_years"], "t2_years": st["t2_years"],
+                                                          "start_date": st["start_date"].isoformat(),
+                                                          "end_date": spec.cfg.end.isoformat(), "values": spec.values})
+    try:
+        optimize.start(oid, spec, _dataset_lock)
+    except RuntimeError as e:
+        db.update_optimization(oid, status="errore", error=str(e), finished=True)
+        raise HTTPException(409, str(e))
+    return _optimization_out(db.get_optimization(oid))
+
+
+def _optimization_out(row: dict) -> dict:
+    from . import optimize
+
+    live = optimize.live_progress(row["id"])
+    return row | ({"progress": live} if live else {})
+
+
+@app.get("/api/strategies/{sid}/optimizations")
+def optimizations_list(sid: int):
+    _strategy_or_404(sid)
+    return db.list_optimizations(sid)
+
+
+@app.get("/api/optimizations/{oid}")
+def optimization_get(oid: int):
+    row = db.get_optimization(oid)
+    if row is None:
+        raise HTTPException(404, f"Ottimizzazione {oid} non trovata")
+    return _optimization_out(row)
+
+
+@app.post("/api/optimizations/{oid}/cancel")
+def optimization_cancel(oid: int):
+    from . import optimize
+
+    if not optimize.cancel(oid):
+        raise HTTPException(409, "L'ottimizzazione non è in corso")
+    return {"cancelling": oid}
+
+
+class ApplyIn(BaseModel):
+    rank: int = Field(0, ge=0, le=9, description="0 = la migliore, 1 = la seconda, ...")
+    as_new: bool = True
+    name: Optional[str] = Field(None, max_length=80)
+
+
+@app.post("/api/optimizations/{oid}/apply")
+def optimization_apply(oid: int, req: ApplyIn):
+    """Usa i parametri di una combinazione: come nuova strategia o al posto di quelli della strategia."""
+    row = db.get_optimization(oid)
+    if row is None or row["status"] != "completata":
+        raise HTTPException(409, "Ottimizzazione non completata")
+    st = _strategy_or_404(row["strategy_ref"])
+    top = row["result"]["top"]
+    if req.rank >= len(top):
+        raise HTTPException(422, "Combinazione non presente")
+    params = st["params"] | row["spec"]["base_params"] | top[req.rank]["combo"]
+    data = {k: st[k] for k in db.STRATEGY_FIELDS} | {"params": params}
+    if req.as_new:
+        data["name"] = (req.name or f"{st['name']} – ottimizzata")[:80]
+        data["notes"] = f"Parametri dall'ottimizzazione n. {oid} (combinazione n. {req.rank + 1})."
+        return db.get_strategy(db.save_strategy(data))
+    return db.get_strategy(db.save_strategy(data, st["id"]))
 
 
 @app.get("/api/strategies/{sid}/backtest")

@@ -299,6 +299,36 @@ table.ledger td:first-child { min-width: 180px; }
 .act-riduci { background: var(--warn-bg); color: var(--warn); }
 .act-vendi { background: var(--bad-bg); color: var(--bad); }
 
+/* Ottimizzazione */
+table.opt-params td { vertical-align: middle; padding: 6px 8px; }
+table.opt-params input[type="number"] { width: 90px; padding: 6px 8px; }
+table.opt-params input[type="checkbox"] { width: auto; }
+.opt-options { margin-top: 12px; align-items: start; }
+.opt-preview { background: var(--surface-2); border-radius: 8px; padding: 10px 14px; margin: 14px 0 0; }
+#opt-history { width: auto; max-width: 420px; }
+.opt-progress { margin-top: 14px; }
+.opt-progress .row { display: flex; justify-content: space-between; gap: 10px; align-items: center; font-size: 14px; margin-bottom: 6px; }
+.opt-progress .bar { height: 10px; }
+.opt-progress .bar > span { background: var(--accent); transition: width .4s; }
+table.opt-best tr.changed td { background: var(--info-bg); }
+table.opt-compare tr.group td { font-size: 12px; text-transform: uppercase; letter-spacing: .03em; color: var(--muted);
+  background: var(--surface-2); font-weight: 600; }
+table.opt-compare tr.best td:first-child { font-weight: 600; }
+table.opt-top .link-btn { white-space: nowrap; }
+.opt-verdict { border-radius: 8px; padding: 12px 14px; margin: 12px 0 6px; }
+.opt-verdict.good { background: var(--good-bg); color: var(--good); }
+.opt-verdict.bad { background: var(--bad-bg); color: var(--bad); }
+table.opt-compare td .badge, table.opt-compare td { white-space: nowrap; }
+.sens-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
+.sens { background: var(--surface-2); border-radius: 8px; padding: 10px 12px; }
+.sens-title { font-size: 13px; font-weight: 600; margin-bottom: 4px; }
+.sens-chart { width: 100%; height: auto; display: block; }
+.sens-chart .axis { fill: var(--muted); font-size: 10px; }
+.sens-chart .baseline { stroke: var(--muted); stroke-width: 1; opacity: .6; }
+.sens-bar { fill: var(--g-pos1); }
+.sens-bar.best { fill: var(--g-pos2); }
+.sens-val { fill: var(--text); font-size: 10px; font-variant-numeric: tabular-nums; }
+
 @media (max-width: 640px) {
   .section-head { flex-direction: column; }
   .rating-tiles { grid-template-columns: repeat(2, 1fr); }

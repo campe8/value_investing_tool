@@ -128,6 +128,18 @@ CREATE TABLE IF NOT EXISTS strategie (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Ottimizzazioni dei parametri di una strategia (vit/optimize.py)
+CREATE TABLE IF NOT EXISTS ottimizzazioni (
+    id           SERIAL PRIMARY KEY,
+    strategy_ref INTEGER NOT NULL REFERENCES strategie(id) ON DELETE CASCADE,
+    status       TEXT NOT NULL,      -- in attesa / preparazione / in corso / completata / annullata / errore / interrotta
+    spec         JSONB NOT NULL,     -- parametri fissi, intervalli, criterio, quota di addestramento, ...
+    progress     JSONB,
+    result       JSONB,
+    error        TEXT,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at  TIMESTAMPTZ
+);
 -- Aziende presenti solo per i backtest (es. uscite dall'S&P 500): non compaiono nell'interfaccia
 ALTER TABLE companies ADD COLUMN IF NOT EXISTS historical_only BOOLEAN NOT NULL DEFAULT false;
 -- Composizione storica dell'S&P 500 (fonte: Wikipedia)
@@ -523,6 +535,53 @@ def save_strategy(data: dict, sid: Optional[int] = None) -> int:
 def delete_strategy(sid: int) -> bool:
     with _conn() as c:
         return c.execute("DELETE FROM strategie WHERE id = %s RETURNING id", (sid,)).fetchone() is not None
+
+
+# --- Ottimizzazioni ----------------------------------------------------------
+
+def create_optimization(strategy_ref: int, spec: dict) -> int:
+    from psycopg.types.json import Jsonb
+
+    with _conn() as c:
+        return c.execute("INSERT INTO ottimizzazioni (strategy_ref, status, spec) VALUES (%s, 'in attesa', %s) "
+                         "RETURNING id", (strategy_ref, Jsonb(spec))).fetchone()["id"]
+
+
+def update_optimization(oid: int, status: Optional[str] = None, progress: Optional[dict] = None,
+                        result: Optional[dict] = None, error: Optional[str] = None, finished: bool = False) -> None:
+    from psycopg.types.json import Jsonb
+
+    sets, vals = [], []
+    for col, val in (("status", status), ("progress", progress), ("result", result), ("error", error)):
+        if val is not None:
+            sets.append(f"{col} = %s")
+            vals.append(Jsonb(val) if col in ("progress", "result") else val)
+    if finished:
+        sets.append("finished_at = now()")
+    if sets:
+        with _conn() as c:
+            c.execute(f"UPDATE ottimizzazioni SET {', '.join(sets)} WHERE id = %s", [*vals, oid])
+
+
+def mark_interrupted_optimizations() -> None:
+    """All'avvio del server: le ottimizzazioni rimaste "in corso" si sono interrotte con il server precedente."""
+    with _conn() as c:
+        c.execute("UPDATE ottimizzazioni SET status = 'interrotta', finished_at = now() "
+                  "WHERE status IN ('in attesa', 'preparazione', 'in corso')")
+
+
+def get_optimization(oid: int) -> Optional[dict]:
+    with _conn() as c:
+        return c.execute("SELECT * FROM ottimizzazioni WHERE id = %s", (oid,)).fetchone()
+
+
+def list_optimizations(strategy_ref: int) -> list[dict]:
+    """Ottimizzazioni di una strategia (senza il risultato completo), dalla più recente."""
+    with _conn() as c:
+        return c.execute("""SELECT id, status, spec, progress, error, created_at, finished_at,
+                                   result->'best'->'train'->'window_median' AS best_train_median,
+                                   result->'best'->'test'->'window_median' AS best_test_median
+                            FROM ottimizzazioni WHERE strategy_ref = %s ORDER BY id DESC""", (strategy_ref,)).fetchall()
 
 
 def latest_backtest(sid: int) -> Optional[dict]:

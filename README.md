@@ -109,6 +109,15 @@ Wikipedia, comprese quelle poi uscite. Delle aziende uscite dal 2010 ne sono dis
 copertura media. Testare sulla lista di oggi (`--universe sp500`) gonfiava i risultati di circa
 4,5 punti l'anno. Il riferimento corretto è lo SPY, che è l'indice reale.
 
+**Ottimizzazione dei parametri.** Nella pagina di una strategia si scelgono i parametri da far variare
+(intervallo e passo), il criterio (predefinito: rendimento annuo mediano delle finestre T2) e la quota del
+periodo usata per l'addestramento (predefinita 70%). Il motore (`vit/optimize.py`) prova tutte le combinazioni
+se sono poche, altrimenti un campione casuale affinato intorno alle migliori; ognuna è un backtest completo.
+La combinazione migliore si sceglie solo sul periodo di **addestramento** e si giudica sul periodo di
+**verifica** (anni mai usati per scegliere), confrontandola con i parametri attuali: se in verifica fa
+peggio, il vantaggio è probabilmente un adattamento al passato. I processi in parallelo sono limitati dalla
+memoria libera (circa 260 MB ciascuno).
+
 **Velocità.** Fotografie delle aziende e rendimenti trimestrali sono salvati in `.cache/backtest/`
 (si rigenerano quando cambiano i dati); `backtest.run_many` prova più combinazioni di parametri in
 parallelo (circa 30 al minuto su 8 core).
@@ -137,6 +146,7 @@ I test di integrazione su PostgreSQL partono solo se è impostata `TEST_DATABASE
 | `vit/history.py` | Azienda come appariva a una data passata (point-in-time) |
 | `vit/strategies.py` | Strategie di scelta dei titoli, parametrizzate |
 | `vit/backtest.py` | Backtest con ribilanciamento trimestrale e finestre di test |
+| `vit/optimize.py` | Ottimizzazione dei parametri (addestramento / verifica) |
 | `vit/sp500.py` | Lista attuale e composizione storica dell'S&P 500 (Wikipedia), aziende uscite dall'indice |
 | `vit/main.py` | API REST (FastAPI) e servizio dell'interfaccia |
 | `frontend/` | Interfaccia web (HTML/CSS/JS, nessuna build) |

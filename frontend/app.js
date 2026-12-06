@@ -811,6 +811,7 @@ function openEditor(s) {
   form.elements.type.addEventListener("change", () => openEditor({ ...(collectStrategy(form)), id: s?.id }));
   form.addEventListener("submit", (e) => { e.preventDefault(); saveStrategy(form, s?.id, e.submitter?.dataset.run === "1"); });
   ed.querySelector("#strat-delete")?.addEventListener("click", () => deleteStrategy(s));
+  renderOptimizer(s);
   if (s?.last_run_id) loadLastBacktest(s.id);
   else document.getElementById("strat-result").innerHTML = "";
 }
@@ -862,6 +863,7 @@ async function deleteStrategy(s) {
     await api(`/api/strategies/${s.id}`, null, "DELETE");
     strat.editing = null;
     document.getElementById("strat-editor").innerHTML = "";
+    renderOptimizer(null);
     document.getElementById("strat-result").innerHTML = "";
     await openStrategies();
   } catch (e) {
@@ -1285,6 +1287,293 @@ function renderLedger(idx) {
 function quarterLabel(iso) {
   const [y, m] = iso.split("-").map(Number);
   return `${Math.floor((m - 1) / 3) + 1}° trimestre ${y}`;
+}
+
+// ---------------------------------------------------------------- ottimizzazione dei parametri
+const opt = { sid: null, poll: null, previewTimer: null, objectives: null, job: null };
+const OPT_RATE_PER_MIN = 25;  // combinazioni al minuto (stima, 8 core)
+const OPT_OBJECTIVES = {
+  window_median: "Rendimento annuo mediano delle finestre T2", annual_return: "Rendimento annuo sull'intero periodo",
+  beat_pct: "Quota di finestre che battono l'S&P 500", calmar: "Rendimento annuo / perdita massima (rischio)",
+};
+
+function renderOptimizer(s) {
+  const box = document.getElementById("strat-optimizer");
+  clearInterval(opt.poll);
+  opt.sid = s?.id || null;
+  if (!s?.id) { box.innerHTML = ""; return; }
+  const type = typeOf(s.type);
+  const shown = (p, v) => (p.kind === "pct" ? +(v * 100).toFixed(2) : v);
+  const unit = (p) => (p.kind === "pct" ? "%" : "");
+  box.innerHTML = `<form id="opt-form" class="card">
+    <h2>Ottimizzazione dei parametri</h2>
+    <p class="hint">Il motore prova varie combinazioni dei parametri selezionati (gli altri restano ai valori della strategia),
+      ciascuna con un backtest completo, e sceglie la migliore secondo il criterio, calcolato solo sul periodo di
+      <strong>addestramento</strong>. Il periodo di <strong>verifica</strong>, mai usato per scegliere, mostra come la combinazione
+      si comporta su anni che l'ottimizzazione non ha visto. Limiti, T1, T2 e periodo sono quelli della strategia salvata.</p>
+    <div class="table-wrap"><table class="opt-params">
+      <thead><tr><th>Ottimizza</th><th>Parametro</th><th class="num">Valore attuale</th><th>Da</th><th>A</th><th>Passo</th><th class="num">Valori</th></tr></thead>
+      <tbody>${type.params.map((p) => `<tr data-param="${p.name}" data-kind="${p.kind}">
+        <td><input type="checkbox" name="on_${p.name}" aria-label="Ottimizza ${esc(p.label)}"></td>
+        <td>${esc(p.label)}</td>
+        <td class="num">${fmtNum(shown(p, s.params[p.name] ?? p.default), p.kind === "pct" ? 1 : 0)}${unit(p)}</td>
+        <td><span class="with-unit"><input type="number" name="min_${p.name}" value="${shown(p, p.low)}" step="any">${unit(p) ? `<em>${unit(p)}</em>` : ""}</span></td>
+        <td><span class="with-unit"><input type="number" name="max_${p.name}" value="${shown(p, p.high)}" step="any">${unit(p) ? `<em>${unit(p)}</em>` : ""}</span></td>
+        <td><span class="with-unit"><input type="number" name="step_${p.name}" value="${shown(p, p.step)}" step="any" min="0">${unit(p) ? `<em>${unit(p)}</em>` : ""}</span></td>
+        <td class="num count" data-count="${p.name}">–</td></tr>`).join("")}</tbody></table></div>
+    <div class="form-grid opt-options">
+      <label>Criterio di scelta<select name="objective"></select></label>
+      <label>Periodo di addestramento<span class="with-unit"><input type="number" name="train" value="70" min="30" max="90" step="5"><em>%</em></span>
+        <small>La parte iniziale del periodo; il resto è la verifica.</small></label>
+      <label>Combinazioni massime<input type="number" name="max_evals" value="200" min="10" max="2000" step="10">
+        <small>Oltre questo numero si prova un campione casuale, poi si affina intorno alle migliori.</small></label>
+    </div>
+    <p id="opt-preview" class="opt-preview hint">Seleziona almeno un parametro da ottimizzare.</p>
+    <div class="actions">
+      <button type="submit" class="primary" id="opt-start">Avvia ottimizzazione</button>
+      <select id="opt-history" aria-label="Ottimizzazioni precedenti"></select>
+    </div>
+    <div id="opt-status"></div>
+  </form>
+  <div id="opt-result"></div>`;
+
+  const form = box.querySelector("#opt-form");
+  form.addEventListener("input", schedulePreview);
+  form.addEventListener("change", schedulePreview);
+  form.addEventListener("submit", (e) => { e.preventDefault(); startOptimization(form); });
+  box.querySelector("#opt-history").addEventListener("change", (e) => { if (e.target.value) showOptimization(Number(e.target.value)); });
+  loadOptimizationHistory(true);
+  schedulePreview();
+}
+
+function optimizeBody(form) {
+  const ranges = {};
+  form.querySelectorAll("tr[data-param]").forEach((tr) => {
+    const n = tr.dataset.param, k = tr.dataset.kind === "pct" ? 100 : 1;
+    if (!form.elements[`on_${n}`].checked) return;
+    ranges[n] = { min: Number(form.elements[`min_${n}`].value) / k, max: Number(form.elements[`max_${n}`].value) / k,
+                  step: Number(form.elements[`step_${n}`].value) / k };
+  });
+  return { ranges, objective: form.elements.objective.value || "window_median",
+           train_fraction: Number(form.elements.train.value) / 100, max_evals: Number(form.elements.max_evals.value) };
+}
+
+function schedulePreview() {
+  clearTimeout(opt.previewTimer);
+  opt.previewTimer = setTimeout(updatePreview, 250);
+}
+
+async function updatePreview() {
+  const form = document.getElementById("opt-form");
+  if (!form) return;
+  const body = optimizeBody(form), out = document.getElementById("opt-preview");
+  const btn = document.getElementById("opt-start");
+  try {
+    const p = await api(`/api/strategies/${opt.sid}/optimize/preview`, Object.keys(body.ranges).length ? body : { ...body, ranges: {} });
+    if (!opt.objectives) {
+      opt.objectives = p.objectives;
+      form.elements.objective.innerHTML = Object.entries(p.objectives).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("");
+    }
+    form.querySelectorAll("[data-count]").forEach((td) => (td.textContent = p.values[td.dataset.count]?.length ?? "–"));
+    const n = Object.keys(body.ranges).length;
+    if (!n) { out.textContent = "Seleziona almeno un parametro da ottimizzare."; btn.disabled = true; return; }
+    const minutes = Math.max(1, Math.round(p.minutes ?? p.planned / OPT_RATE_PER_MIN));
+    out.innerHTML = `<strong>${nf(0).format(p.grid_size)}</strong> combinazioni possibili ·
+      ${p.exhaustive ? "verranno provate tutte" : `ne verranno provate circa <strong>${nf(0).format(p.planned)}</strong>`}
+      · tempo stimato <strong>~${minutes} min</strong>
+      <span class="hint">(${p.workers} ${p.workers === 1 ? "processo" : "processi"} in parallelo${p.free_memory_mb != null ? `, in base alla memoria libera: ${nf(1).format(p.free_memory_mb / 1024)} GB` : ""})</span><br>
+      Addestramento ${fmtDateIt(p.start)} → ${fmtDateIt(p.split_date)} · verifica ${fmtDateIt(p.split_date)} → ${fmtDateIt(p.end)}`;
+    btn.disabled = false;
+  } catch (e) {
+    out.innerHTML = `<span class="neg">${esc(e.message)}</span>`;
+    btn.disabled = true;
+  }
+}
+
+async function loadOptimizationHistory(showLatest) {
+  const sel = document.getElementById("opt-history");
+  if (!sel) return;
+  const list = await api(`/api/strategies/${opt.sid}/optimizations`).catch(() => []);
+  sel.hidden = !list.length;
+  sel.innerHTML = `<option value="">Ottimizzazioni precedenti (${list.length})</option>` + list.map((o) =>
+    `<option value="${o.id}">n. ${o.id} · ${new Date(o.created_at).toLocaleString("it-IT")} · ${esc(o.status)}${o.best_train_median != null ? ` · mediana ${fmtPct(o.best_train_median)}` : ""}</option>`).join("");
+  if (showLatest && list.length) showOptimization(list[0].id);
+}
+
+async function startOptimization(form) {
+  const btn = document.getElementById("opt-start");
+  btn.disabled = true;
+  try {
+    const job = await api(`/api/strategies/${opt.sid}/optimize`, optimizeBody(form));
+    showOptimization(job.id);
+    loadOptimizationHistory(false);
+  } catch (e) {
+    document.getElementById("opt-status").innerHTML = `<div class="error">${esc(e.message)}</div>`;
+    btn.disabled = false;
+  }
+}
+
+async function showOptimization(oid) {
+  clearInterval(opt.poll);
+  const tick = async () => {
+    let job;
+    try { job = await api(`/api/optimizations/${oid}`); } catch (e) { clearInterval(opt.poll); return; }
+    opt.job = job;
+    renderOptimizationStatus(job);
+    if (!["in attesa", "preparazione", "in corso"].includes(job.status)) {
+      clearInterval(opt.poll);
+      const btn = document.getElementById("opt-start");
+      if (btn) btn.disabled = false;
+      if (job.status === "completata") renderOptimizationResult(job);
+      else document.getElementById("opt-result").innerHTML = "";
+      loadOptimizationHistory(false);
+    }
+  };
+  await tick();
+  if (["in attesa", "preparazione", "in corso"].includes(opt.job?.status)) opt.poll = setInterval(tick, 2000);
+}
+
+function renderOptimizationStatus(job) {
+  const box = document.getElementById("opt-status");
+  if (!box) return;
+  const running = ["in attesa", "preparazione", "in corso"].includes(job.status);
+  const pr = job.progress || {};
+  const pctDone = pr.total ? Math.round((100 * pr.done) / pr.total) : 0;
+  if (running) {
+    document.getElementById("opt-start").disabled = true;
+    box.innerHTML = `<div class="opt-progress">
+      <div class="row"><span>Ottimizzazione n. ${job.id}: <strong>${esc(job.status)}</strong>
+        ${job.status === "preparazione" ? "(preparazione dei dati, fino a un minuto)" : pr.total ? `— ${pr.done} di ${pr.total} combinazioni` : ""}</span>
+        <button type="button" class="link-btn danger" id="opt-cancel">Annulla</button></div>
+      <div class="bar"><span style="width:${pctDone}%"></span></div></div>`;
+    box.querySelector("#opt-cancel").addEventListener("click", () => api(`/api/optimizations/${job.id}/cancel`, {}).catch(() => {}));
+  } else if (job.status === "errore" || job.status === "annullata" || job.status === "interrotta") {
+    box.innerHTML = `<div class="${job.status === "errore" ? "error" : "hint"}">Ottimizzazione n. ${job.id}: ${esc(job.status)}${job.error ? ` – ${esc(job.error)}` : ""}</div>`;
+  } else {
+    box.innerHTML = "";
+  }
+}
+
+function renderOptimizationResult(job) {
+  const r = job.result, out = document.getElementById("opt-result");
+  const type = typeOf(strat.editing?.type || "giudizio_tool");
+  const pmeta = Object.fromEntries(type.params.map((p) => [p.name, p]));
+  const fmtParam = (n, v) => { const p = pmeta[n]; return p?.kind === "pct" ? fmtPct(v, 1) : fmtNum(v, Number.isInteger(v) ? 0 : 2); };
+  const names = Object.keys(r.best.combo);
+  const objName = opt.objectives?.[r.objective] || OPT_OBJECTIVES[r.objective] || r.objective;
+  const objFmt = (v) => (v == null ? "–" : r.objective === "beat_pct" ? fmtPct(v, 0) : r.objective === "calmar" ? fmtNum(v, 2) : fmtPct(v));
+  const base = r.baseline_result;
+  const row = (label, sm, cls_ = "") => sm && sm.quarters ? `<tr class="${cls_}"><td>${label}</td>
+      <td class="num">${fmtPct(sm.annual_return)} ${ratingBadge(sm.rating)}</td>
+      <td class="num">${sm.window_median == null ? '<span class="hint">periodo &lt; T2</span>' : `${fmtPct(sm.window_median)} ${ratingBadge(sm.window_rating)}`}</td>
+      <td class="num">${fmtPct(sm.beat_pct, 0)}</td><td class="num neg">${fmtPct(sm.max_drawdown)}</td>
+      <td class="num">${fmtPct(sm.benchmark_annual_return)}</td><td class="num">${fmtNum(sm.avg_positions, 1)}</td></tr>`
+    : `<tr><td>${label}</td><td colspan="6" class="hint">nessun trimestre</td></tr>`;
+  const stab = r.stability;
+  const gap = stab.neighbours ? Math.abs((stab.mean ?? 0) - (r.best.objective ?? 0)) / Math.max(Math.abs(r.best.objective || 0), 1e-9) : null;
+  const stabText = stab.neighbours
+    ? `Stabilità: le ${stab.neighbours} combinazioni vicine (un passo in un parametro) ottengono in media ${objFmt(stab.mean)}, contro ${objFmt(r.best.objective)} della migliore:
+       ${gap <= 0.10 ? "risultato <strong>stabile</strong>." : gap <= 0.25 ? "risultato <strong>poco stabile</strong>." : "la migliore è un <strong>picco isolato</strong>."}`
+    : "Stabilità non valutabile: nessuna combinazione vicina provata.";
+  // Giudizio sulla verifica: è ciò che conta per decidere se usare la combinazione
+  const bt = r.best.objective_test ?? objective(r.best.test, r.objective), at = base ? (base.objective_test ?? objective(base.test, r.objective)) : null;
+  let verdict = "";
+  if (bt != null && at != null) {
+    verdict = bt > at
+      ? `<div class="opt-verdict good">Nella <strong>verifica</strong> la combinazione migliore supera i parametri attuali (${objFmt(bt)} contro ${objFmt(at)}):
+          il miglioramento regge anche su anni non usati per sceglierla.${gap != null && gap > 0.25 ? " Attenzione però alla stabilità: è un picco isolato." : ""}</div>`
+      : `<div class="opt-verdict bad">Nella <strong>verifica</strong> la combinazione migliore fa <strong>peggio</strong> dei parametri attuali (${objFmt(bt)} contro ${objFmt(at)}):
+          il vantaggio in addestramento è probabilmente un adattamento al passato. <strong>Non conviene applicarla.</strong></div>`;
+  }
+
+  out.innerHTML = `<div class="card">
+    <div class="company-head"><div><h2>Risultato dell'ottimizzazione n. ${job.id}</h2>
+      <div class="sub">Criterio: ${esc(objName)} · ${nf(0).format(r.evaluated)} combinazioni provate su ${nf(0).format(r.grid_size)}
+        ${r.exhaustive ? "(tutte)" : "(campione e affinamento)"} · addestramento fino al ${fmtDateIt(r.split_date)}, verifica dopo</div></div></div>
+
+    <h3>Combinazione migliore</h3>
+    <div class="table-wrap"><table class="opt-best"><thead><tr><th>Parametro</th><th class="num">Valore attuale</th><th class="num">Migliore</th></tr></thead>
+      <tbody>${names.map((n) => `<tr class="${r.baseline[n] !== r.best.combo[n] ? "changed" : ""}"><td>${esc(pmeta[n]?.label || n)}</td>
+        <td class="num">${fmtParam(n, r.baseline[n])}</td><td class="num"><strong>${fmtParam(n, r.best.combo[n])}</strong></td></tr>`).join("")}</tbody></table></div>
+
+    <h3>Confronto</h3>
+    <div class="table-wrap"><table class="opt-compare"><thead><tr><th></th><th class="num">Rendimento annuo</th><th class="num">Mediana finestre T2</th>
+      <th class="num">Battono l'S&amp;P 500</th><th class="num">Perdita max</th><th class="num">S&amp;P 500</th><th class="num">Titoli</th></tr></thead>
+      <tbody>
+        <tr class="group"><td colspan="7">Addestramento (usato per scegliere)</td></tr>
+        ${row("Migliore", r.best.train, "best")}${base ? row("Parametri attuali", base.train) : ""}
+        <tr class="group"><td colspan="7">Verifica (anni mai visti dall'ottimizzazione)</td></tr>
+        ${row("Migliore", r.best.test, "best")}${base ? row("Parametri attuali", base.test) : ""}
+        <tr class="group"><td colspan="7">Intero periodo</td></tr>
+        ${row("Migliore", r.best.full, "best")}${base ? row("Parametri attuali", base.full) : ""}
+      </tbody></table></div>
+    ${verdict}
+    <p class="hint">${stabText}</p>
+    <div class="actions">
+      <button type="button" class="primary" data-apply="new" data-rank="0">Salva come nuova strategia</button>
+      <button type="button" data-apply="here" data-rank="0">Applica a questa strategia</button>
+    </div>
+
+    <h3>Le 10 migliori combinazioni</h3>
+    <div class="table-wrap"><table class="opt-top"><thead><tr><th>#</th>${names.map((n) => `<th class="num">${esc(pmeta[n]?.label || n)}</th>`).join("")}
+      <th class="num">Criterio – addestramento</th><th class="num">Criterio – verifica</th><th></th></tr></thead>
+      <tbody>${r.top.map((x, i) => `<tr><td>${i + 1}</td>${names.map((n) => `<td class="num">${fmtParam(n, x.combo[n])}</td>`).join("")}
+        <td class="num"><strong>${objFmt(x.objective)}</strong></td><td class="num">${objFmt(x.objective_test)}</td>
+        <td><button type="button" class="link-btn" data-apply="new" data-rank="${i}" title="Salva questa combinazione come nuova strategia">Salva</button></td></tr>`).join("")}</tbody></table></div>
+
+    <h3>Sensibilità ai parametri</h3>
+    <p class="hint">Per ogni valore del parametro: miglior risultato del criterio (addestramento) tra le combinazioni provate con quel valore.
+      Un andamento regolare è più affidabile di un picco su un solo valore.</p>
+    <div class="sens-grid">${names.map((n) => `<div class="sens"><div class="sens-title">${esc(pmeta[n]?.label || n)}</div>
+      ${sensitivityChart(r.sensitivity[n], (v) => fmtParam(n, v), objFmt, r.best.combo[n])}</div>`).join("")}</div>
+  </div>`;
+
+  out.querySelectorAll("[data-apply]").forEach((b) => b.addEventListener("click", () => applyOptimization(job.id, Number(b.dataset.rank), b.dataset.apply === "new")));
+}
+
+// Criterio calcolato nel browser per un riepilogo (come vit/optimize.py, objective_value)
+function objective(sm, name) {
+  if (!sm || !sm.quarters) return null;
+  if (name === "window_median") return sm.window_median ?? sm.annual_return;
+  if (name === "annual_return") return sm.annual_return;
+  if (name === "beat_pct") return sm.beat_pct;
+  if (name === "calmar") return sm.annual_return == null || sm.max_drawdown == null ? null : sm.annual_return / Math.max(Math.abs(sm.max_drawdown), 0.05);
+  return null;
+}
+
+// Colonne: miglior valore del criterio per ogni valore del parametro (etichette sopra le colonne)
+function sensitivityChart(rows, fmtX, fmtY, bestValue) {
+  const vals = rows.map((r) => r.best).filter((v) => v != null);
+  if (!vals.length) return '<p class="hint">Nessun dato.</p>';
+  const W = 300, H = 150, m = { t: 18, b: 24, l: 6, r: 6 };
+  const lo = Math.min(0, ...vals), hi = Math.max(0, ...vals) || 1;
+  const bw = (W - m.l - m.r) / rows.length, ih = H - m.t - m.b;
+  const Y = (v) => m.t + ih - ((v - lo) / (hi - lo || 1)) * ih;
+  const bars = rows.map((r, i) => {
+    const x = m.l + i * bw + bw * 0.18, w = Math.min(24, bw * 0.64);
+    const cx = m.l + i * bw + bw / 2;
+    if (r.best == null) return `<text x="${cx}" y="${H - 8}" text-anchor="middle" class="axis">${esc(fmtX(r.value))}</text>`;
+    const y0 = Y(0), y1 = Y(r.best), top = Math.min(y0, y1), h = Math.max(1, Math.abs(y1 - y0));
+    return `<rect x="${cx - w / 2}" y="${top}" width="${w}" height="${h}" rx="3" class="sens-bar${r.value === bestValue ? " best" : ""}">
+        <title>${esc(fmtX(r.value))}: ${esc(fmtY(r.best))} (${r.count} combinazioni)</title></rect>
+      <text x="${cx}" y="${Math.max(top - 4, 10)}" text-anchor="middle" class="sens-val">${esc(fmtY(r.best))}</text>
+      <text x="${cx}" y="${H - 8}" text-anchor="middle" class="axis">${esc(fmtX(r.value))}</text>`;
+  }).join("");
+  return `<svg viewBox="0 0 ${W} ${H}" class="sens-chart" role="img"><line x1="${m.l}" x2="${W - m.r}" y1="${Y(0)}" y2="${Y(0)}" class="baseline"/>${bars}</svg>`;
+}
+
+async function applyOptimization(oid, rank, asNew) {
+  if (!asNew && !confirm("Sostituire i parametri della strategia con quelli della combinazione scelta?")) return;
+  try {
+    const st = await api(`/api/optimizations/${oid}/apply`, { rank, as_new: asNew });
+    strat.list = await api("/api/strategies");
+    renderStrategyList();
+    openEditor(strat.list.find((x) => x.id === st.id) || st);
+    document.getElementById("strat-result").innerHTML = `<div class="card hint">${asNew ? "Nuova strategia creata" : "Parametri aggiornati"}:
+      premi <strong>Salva ed esegui backtest</strong> per vedere il risultato completo.</div>`;
+  } catch (e) {
+    alert(e.message);
+  }
 }
 
 // ---------------------------------------------------------------- init
