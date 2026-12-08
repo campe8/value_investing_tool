@@ -689,7 +689,6 @@ window.addEventListener("resize", () => {
 });
 
 // ---------------------------------------------------------------- strategie
-const RATING_LABELS = ["scarso", "buono", "ottimo", "eccellente"];
 const ratingBadge = (r) => (r ? `<span class="badge r-${esc(r)}">${esc(r)}</span>` : "");
 const strat = { types: null, list: [], editing: null, result: null, chartData: null };
 
@@ -786,10 +785,6 @@ function openEditor(s) {
       ${field("l_max_positions", "Numero massimo di titoli", lim.max_positions, 'min="1" max="50" step="1"', "")}
       ${field("l_max_weight", "Peso massimo per titolo", +(lim.max_weight * 100).toFixed(2), 'min="1" max="100" step="1"',
         "Se i titoli scelti sono pochi, la parte restante resta in liquidità.", "%")}
-      ${field("l_max_per_sector", "Titoli massimi per settore", lim.max_per_sector, 'min="0" max="50" step="1"', "0 = nessun limite.")}
-      ${field("l_min_market_cap", "Capitalizzazione minima", lim.min_market_cap, 'min="0" step="0.5"', "", "mld USD")}
-      ${field("cost", "Costo per operazione", +((s?.cost ?? T.defaults.cost) * 100).toFixed(3), 'min="0" max="2" step="0.05"',
-        "Commissioni e spread su ogni acquisto o vendita.", "%")}
       <label class="wide">Pesi dei titoli
         <select name="l_weighting">${Object.entries(T.weightings).map(([k, v]) =>
           `<option value="${k}" ${lim.weighting === k ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>
@@ -801,11 +796,6 @@ function openEditor(s) {
         <small>Lascia correre: i titoli ancora scelti mantengono il peso raggiunto (anche oltre il massimo); si vendono
           solo quelli usciti e i nuovi entrano con la liquidità disponibile.</small></label>
     </div>
-    <fieldset class="sectors"><legend>Settori esclusi</legend>
-      ${T.sectors.map((sec) => `<label class="chk"><input type="checkbox" name="exclude" value="${esc(sec)}"
-        ${lim.exclude_sectors.includes(sec) ? "checked" : ""}> ${esc(sec)}</label>`).join("")}
-      <small class="hint">Le aziende uscite dall'indice non hanno il settore e non vengono escluse.</small>
-    </fieldset>
     <label class="notes-field">Note<textarea name="notes" rows="2" maxlength="2000">${esc(s?.notes || "")}</textarea></label>
 
     <div class="actions">
@@ -821,7 +811,7 @@ function openEditor(s) {
   ed.querySelector("#strat-delete")?.addEventListener("click", () => deleteStrategy(s));
   bindParamModes(form);
   if (s?.search && s.id && strat.running !== s.id) resumeOptimization(s.id);
-  if (s?.last_run_id) loadLastBacktest(s.id);
+  if (s?.id && (s.last_run_id || s.search)) loadLastBacktest(s.id);
   else if (strat.running !== s?.id) document.getElementById("strat-result").innerHTML = "";
 }
 
@@ -830,17 +820,18 @@ function collectStrategy(form) {
   const num = (n) => Number(form.elements[n].value);
   const params = {};
   for (const p of type.params) params[p.name] = p.kind === "pct" ? num(`p_${p.name}`) / 100 : num(`p_${p.name}`);
+  const T = strat.types;
   return {
     name: form.elements.name.value.trim(), type: type.id, params,
     limits: {
+      // Limiti per settore e capitalizzazione e settori esclusi non sono più nel modulo: valori del tool (nessun limite)
       max_positions: num("l_max_positions"), max_weight: num("l_max_weight") / 100,
-      max_per_sector: num("l_max_per_sector"), min_market_cap: num("l_min_market_cap"),
-      exclude_sectors: [...form.querySelectorAll('input[name="exclude"]:checked')].map((c) => c.value),
+      max_per_sector: T.limits.max_per_sector, min_market_cap: T.limits.min_market_cap, exclude_sectors: [],
       weighting: form.elements.l_weighting.value, rebalance: form.elements.l_rebalance.value,
     },
     t1_years: num("t1_years"), t2_years: num("t2_years"),
     start_date: form.elements.start_date.value, end_date: form.elements.end_date.value || null,
-    cost: num("cost") / 100, notes: form.elements.notes.value.trim() || null,
+    cost: T.defaults.cost, notes: form.elements.notes.value.trim() || null,
     search: collectSearch(form, type),
   };
 }
@@ -890,12 +881,46 @@ async function deleteStrategy(s) {
 async function loadLastBacktest(sid) {
   const out = document.getElementById("strat-result");
   if (strat.running === sid) return;
-  try {
-    const r = await api(`/api/strategies/${sid}/backtest`);
-    if (strat.running !== sid && strat.editing?.id === sid) renderBacktest(r);
-  } catch (e) {
-    if (strat.running !== sid) out.innerHTML = "";
+  const [r, opts] = await Promise.all([
+    api(`/api/strategies/${sid}/backtest`).catch(() => null),
+    api(`/api/strategies/${sid}/optimizations`).catch(() => []),
+  ]);
+  if (strat.running === sid || strat.editing?.id !== sid) return;
+  // Ultima ottimizzazione completata senza combinazioni conformi, più recente dell'ultimo backtest
+  const last = opts.find((x) => x.status === "completata");
+  let failed = null;
+  if (last && last.robust === false && (!r || new Date(last.finished_at) > new Date(r.created_at))) {
+    failed = await api(`/api/optimizations/${last.id}`).catch(() => null);
+    if (strat.running === sid || strat.editing?.id !== sid) return;
   }
+  if (r) renderBacktest(r); else out.innerHTML = "";
+  if (failed?.result) {
+    out.insertAdjacentHTML("afterbegin", conformityFailure(failed, !!r));
+    bindOptimizationDetails(out, failed);
+  }
+}
+
+// Riquadro quando nessuna combinazione provata supera il test di conformità
+function conformityFailure(o, hasPrevious) {
+  const r = o.result, rules = r.conformity_rules || {};
+  const c = r.best?.conformity || {};
+  return `<div class="card opt-fail">
+    <h2>Nessuna combinazione supera il test di conformità</h2>
+    <p>Su ${nf(0).format(r.evaluated)} combinazioni provate, nessuna ha in verifica un risultato vicino a quello in addestramento
+      (scarto massimo ${fmtNum((rules.max_gap ?? 0.03) * 100, 1)} punti) e almeno il ${fmtPct(rules.min_good_share ?? 0.7, 0)}
+      delle finestre di verifica con rendimento almeno "buono" (≥ ${fmtPct(rules.good_return ?? 0.1, 0)}).
+      <strong>I parametri della strategia non sono stati modificati.</strong></p>
+    <p class="hint">La migliore in addestramento: ${conformityText(c)}.
+      ${hasPrevious ? "Sotto resta il backtest precedente." : ""} Puoi allargare gli intervalli, cambiare criterio oppure rendere il test meno severo.</p>
+  </div>${optimizationDetails(o)}`;
+}
+
+function conformityText(c) {
+  if (!c || c.passed === undefined) return "–";
+  if (c.reason) return esc(c.reason);
+  const mark = (ok) => (ok ? '<span class="pos">✓</span>' : '<span class="neg">✗</span>');
+  return `${mark(c.gap_ok)} addestramento ${fmtPct(c.train_value)} → verifica ${fmtPct(c.test_value)}
+    (scarto ${c.gap == null ? "–" : fmtNum(c.gap * 100, 1)} punti) · ${mark(c.share_ok)} finestre di verifica almeno "buono": ${fmtPct(c.good_share, 0)}`;
 }
 
 // Riaprendo una strategia con un'ottimizzazione ancora in corso, se ne segue l'avanzamento
@@ -908,10 +933,8 @@ function renderBacktest(r) {
   strat.result = r;
   const out = document.getElementById("strat-result");
   const o = r.optimization;
-  const m = r.metrics, w = m.windows, c = r.config;
+  const m = r.metrics, c = r.config;
   const t2 = fmtYears(c.t2_years);
-  const ratingCounts = RATING_LABELS.map((lbl) => `<div class="rating-tile">
-      <span class="badge r-${lbl}">${lbl}</span><strong>${w.ratings[lbl] || 0}</strong></div>`).join("");
   const kpi = (lbl, val, sub = "") => `<div class="kpi"><div class="lbl">${lbl}</div><div class="val">${val}</div>${sub ? `<div class="sub">${sub}</div>` : ""}</div>`;
 
   out.innerHTML = `${o ? optimizationSummary(o) : ""}<div class="card">
@@ -923,12 +946,7 @@ function renderBacktest(r) {
     <div class="kpis">
       ${kpi("Rendimento annuo", `<span class="${cls(m.annual_return)}">${fmtPct(m.annual_return)}</span>`, ratingBadge(m.rating))}
       ${kpi("S&amp;P 500 (SPY)", fmtPct(m.benchmark_annual_return), `differenza ${fmtSigned(m.annual_return - m.benchmark_annual_return)}`)}
-      ${kpi("Universo a pesi uguali", fmtPct(m.equal_weight_annual_return), "tutti i componenti valutabili")}
-      ${kpi(`Mediana finestre di ${t2}`, fmtPct(w.median), ratingBadge(w.median_rating))}
-      ${kpi("Finestre che battono l'S&amp;P 500", fmtPct(w.beat_benchmark_pct, 0), `${w.count} finestre`)}
-      ${kpi("Perdita massima", `<span class="neg">${fmtPct(m.max_drawdown)}</span>`, `volatilità ${fmtPct(m.volatility)}`)}
       ${kpi("Titoli in media", fmtNum(m.avg_positions, 1), `investito ${fmtPct(m.avg_invested, 0)}`)}
-      ${kpi("Copertura dell'indice", fmtPct(m.coverage, 0), "componenti con dati a ogni trimestre")}
     </div>
   </div>
   <div class="card">
@@ -936,17 +954,6 @@ function renderBacktest(r) {
     <div class="legend"><span><i class="key s-main"></i>Strategia</span><span><i class="key s-bench"></i>S&amp;P 500 (SPY)</span>
       ${c.split_date ? `<span><i class="key split-key"></i>inizio della verifica (${fmtDateIt(c.split_date)})</span>` : ""}</div>
     <div class="chart" id="strat-chart" tabindex="0" aria-label="Valore del portafoglio della strategia e dell'S&P 500; usa le frecce per scorrere i trimestri"></div>
-  </div>
-  <div class="card">
-    <h2>Finestre di test di ${t2}</h2>
-    <p class="hint">Rendimento annuo ottenuto partendo da ogni trimestre x e tenendo la strategia fino a x + T2.
-      Peggiore ${fmtPct(w.min)}, migliore ${fmtPct(w.max)}, media ${fmtPct(w.mean)}.</p>
-    <div class="rating-tiles">${ratingCounts}</div>
-    <details><summary>Dettaglio delle ${w.count} finestre</summary>
-      <div class="table-wrap"><table><thead><tr><th>Dal</th><th class="num">Strategia</th><th class="num">S&amp;P 500</th><th>Giudizio</th></tr></thead>
-      <tbody>${w.detail.map((x) => `<tr><td>${fmtDateIt(x.start)}</td><td class="num">${fmtPct(x.return)}</td>
-        <td class="num">${fmtPct(x.benchmark)}</td><td>${ratingBadge(x.rating)}</td></tr>`).join("")}</tbody></table></div>
-    </details>
   </div>
   <div class="card">
     <h2>Titoli in portafoglio</h2>
@@ -1347,6 +1354,15 @@ function searchOptions(s) {
       <label>Combinazioni massime<input type="number" name="max_evals" value="${se.max_evals ?? 200}" min="10" max="2000" step="10">
         <small>Oltre questo numero si prova un campione casuale, poi si affina intorno alle migliori.</small></label>
     </div>
+    <h4>Test di conformità sul periodo di verifica</h4>
+    <p class="hint">Si scorre la classifica dell'addestramento e si sceglie la prima combinazione che supera entrambe le condizioni;
+      se nessuna le supera, i parametri della strategia restano invariati.</p>
+    <div class="form-grid opt-options">
+      <label>Scarto massimo<span class="with-unit"><input type="number" name="max_gap" value="${+((se.max_gap ?? 0.03) * 100).toFixed(1)}" min="0" max="50" step="0.5"><em>punti</em></span>
+        <small>(a) La mediana delle finestre in verifica non può essere più bassa di quella in addestramento di oltre questi punti percentuali.</small></label>
+      <label>Finestre di verifica almeno "buono"<span class="with-unit"><input type="number" name="min_good_share" value="${Math.round((se.min_good_share ?? 0.7) * 100)}" min="0" max="100" step="5"><em>%</em></span>
+        <small>(b) Quota minima delle finestre di verifica con rendimento annuo ≥ 10%.</small></label>
+    </div>
     <p id="opt-preview" class="opt-preview hint"></p>
   </div>`;
 }
@@ -1377,7 +1393,8 @@ function collectSearch(form, type) {
   }
   if (!Object.keys(ranges).length) return null;
   return { ranges, objective: form.elements.objective.value, train_fraction: Number(form.elements.train.value) / 100,
-           max_evals: Number(form.elements.max_evals.value) };
+           max_evals: Number(form.elements.max_evals.value),
+           max_gap: Number(form.elements.max_gap.value) / 100, min_good_share: Number(form.elements.min_good_share.value) / 100 };
 }
 
 function schedulePreview(form) {
@@ -1476,9 +1493,9 @@ function optimizationSummary(o) {
   const row = (label, sm, c = "") => (sm && sm.quarters ? `<tr class="${c}"><td>${label}</td>
       <td class="num">${fmtPct(sm.annual_return)} ${ratingBadge(sm.rating)}</td>
       <td class="num">${sm.window_median == null ? '<span class="hint">periodo &lt; T2</span>' : `${fmtPct(sm.window_median)} ${ratingBadge(sm.window_rating)}`}</td>
-      <td class="num">${fmtPct(sm.beat_pct, 0)}</td><td class="num neg">${fmtPct(sm.max_drawdown)}</td><td class="num">${fmtNum(sm.avg_positions, 1)}</td></tr>`
+      <td class="num">${fmtNum(sm.avg_positions, 1)}</td></tr>`
     : "");
-  const spy = (sm) => (sm && sm.quarters ? `<tr class="ref"><td>S&amp;P 500 (SPY)</td><td class="num">${fmtPct(sm.benchmark_annual_return)}</td><td colspan="4"></td></tr>` : "");
+  const spy = (sm) => (sm && sm.quarters ? `<tr class="ref"><td>S&amp;P 500 (SPY)</td><td class="num">${fmtPct(sm.benchmark_annual_return)}</td><td colspan="2"></td></tr>` : "");
   const bt = r.best.objective_test ?? objective(r.best.test, r.objective);
   const at = base ? base.objective_test ?? objective(base.test, r.objective) : null;
   const testAnnual = r.best.test?.annual_return, spyAnnual = r.best.test?.benchmark_annual_return;
@@ -1499,6 +1516,13 @@ function optimizationSummary(o) {
   const verdict = msgs.length ? `<div class="opt-verdict ${good ? "good" : "bad"}">La combinazione scelta ${msgs.join(" e ")}.
     ${good ? "Il risultato regge su anni non usati per sceglierla." : "Il vantaggio in addestramento è probabilmente un adattamento al passato: <strong>prudenza</strong>."}
     ${gap != null ? `Stabilità: ${gap <= 0.10 ? "buona" : gap <= 0.25 ? "media" : "bassa (picco isolato)"} — le combinazioni vicine ottengono in media ${objFmt(stab.mean)} contro ${objFmt(r.best.objective)}.` : ""}</div>` : "";
+  const rules = r.conformity_rules;
+  const conformityBox = rules && r.best.conformity ? `<div class="opt-conformity">
+      <strong>Test di conformità superato</strong> (scarto massimo ${fmtNum(rules.max_gap * 100, 1)} punti,
+      almeno il ${fmtPct(rules.min_good_share, 0)} delle finestre di verifica ≥ ${fmtPct(rules.good_return, 0)}):
+      ${conformityText(r.best.conformity)}.
+      ${r.selected_rank > 0 ? `<br>La migliore in addestramento non superava il test: scelta la n. ${r.selected_rank + 1} della classifica.` : ""}
+      <span class="hint">${nf(0).format(r.passed_count)} combinazioni su ${nf(0).format(r.evaluated)} superano il test.</span></div>` : "";
 
   return `<div class="card">
     <h2>Parametri scelti dall'ottimizzazione</h2>
@@ -1508,13 +1532,13 @@ function optimizationSummary(o) {
       <tbody>${names.map((n) => `<tr><td>${esc(pmeta[n]?.label || n)}</td>
         <td>${ranges[n] ? `${fmtParam(n, ranges[n].min)} – ${fmtParam(n, ranges[n].max)}, passo ${fmtParam(n, ranges[n].step)}` : ""}</td>
         <td class="num"><strong>${fmtParam(n, r.best.combo[n])}</strong></td><td class="num">${fmtParam(n, r.baseline[n])}</td></tr>`).join("")}</tbody></table></div>
-    ${verdict}
+    ${conformityBox}${verdict}
     <div class="table-wrap"><table class="opt-compare"><thead><tr><th></th><th class="num">Rendimento annuo</th><th class="num">Mediana finestre T2</th>
-      <th class="num">Battono l'S&amp;P 500</th><th class="num">Perdita max</th><th class="num">Titoli</th></tr></thead>
+      <th class="num">Titoli</th></tr></thead>
       <tbody>
-        <tr class="group"><td colspan="6">Addestramento (usato per scegliere)</td></tr>
+        <tr class="group"><td colspan="4">Addestramento (usato per scegliere)</td></tr>
         ${row("Parametri scelti", r.best.train, "best")}${base ? row("Parametri predefiniti", base.train) : ""}${spy(r.best.train)}
-        <tr class="group"><td colspan="6">Verifica (anni mai visti dall'ottimizzazione)</td></tr>
+        <tr class="group"><td colspan="4">Verifica (anni mai visti dall'ottimizzazione)</td></tr>
         ${row("Parametri scelti", r.best.test, "best")}${base ? row("Parametri predefiniti", base.test) : ""}${spy(r.best.test)}
       </tbody></table></div>
     <p class="hint">Sotto, il backtest completo con i parametri scelti sull'intero periodo; nel grafico la linea verticale separa addestramento e verifica.</p>
@@ -1530,10 +1554,17 @@ function optimizationDetails(o) {
   const names = Object.keys(r.best.combo);
   return `<div class="card"><details><summary>Dettagli dell'ottimizzazione: le 10 migliori combinazioni e la sensibilità ai parametri</summary>
     <div class="table-wrap"><table class="opt-top"><thead><tr><th>#</th>${names.map((n) => `<th class="num">${esc(pmeta[n]?.label || n)}</th>`).join("")}
-      <th class="num">Criterio – addestramento</th><th class="num">Criterio – verifica</th><th></th></tr></thead>
-      <tbody>${r.top.map((x, i) => `<tr><td>${i + 1}</td>${names.map((n) => `<td class="num">${fmtParam(n, x.combo[n])}</td>`).join("")}
-        <td class="num"><strong>${objFmt(x.objective)}</strong></td><td class="num">${objFmt(x.objective_test)}</td>
-        <td>${i ? `<button type="button" class="link-btn" data-copy="${i}" title="Crea una nuova strategia con questi parametri fissi">Crea strategia</button>` : '<span class="hint">scelta</span>'}</td></tr>`).join("")}</tbody></table></div>
+      <th class="num">Criterio – addestramento</th><th class="num">Criterio – verifica</th><th>Test</th><th></th></tr></thead>
+      <tbody>${r.top.map((x, i) => {
+        const rank = r.top_ranks ? r.top_ranks[i] : i;
+        const chosen = r.robust === undefined ? i === 0 : r.robust && rank === r.selected_rank;
+        const c = x.conformity;
+        const test = !c ? "" : c.passed ? '<span class="pos" title="supera il test di conformità">✓</span>'
+          : `<span class="neg" title="${c.reason ? esc(c.reason) : `${c.gap_ok ? "" : "scarto troppo alto"}${!c.gap_ok && !c.share_ok ? ", " : ""}${c.share_ok ? "" : "poche finestre almeno buono"}`}">✗</span>`;
+        return `<tr class="${chosen ? "best" : ""}"><td>${rank + 1}</td>${names.map((n) => `<td class="num">${fmtParam(n, x.combo[n])}</td>`).join("")}
+        <td class="num"><strong>${objFmt(x.objective)}</strong></td><td class="num">${objFmt(x.objective_test)}</td><td class="num">${test}</td>
+        <td>${chosen ? '<span class="hint">scelta</span>' : `<button type="button" class="link-btn" data-copy="${i}" title="Crea una nuova strategia con questi parametri fissi">Crea strategia</button>`}</td></tr>`;
+      }).join("")}</tbody></table></div>
     <h3>Sensibilità ai parametri</h3>
     <p class="hint">Per ogni valore del parametro: miglior risultato del criterio (addestramento) tra le combinazioni provate con quel valore.
       Un andamento regolare è più affidabile di un picco su un solo valore.</p>

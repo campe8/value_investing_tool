@@ -87,3 +87,36 @@ def test_strategy_search_validation():
     assert ok["search"]["ranges"]["target_return"]["step"] == 0.05
     with pytest.raises(HTTPException):  # intervallo non valido
         StrategyIn(**base, search={"ranges": {"target_return": {"min": 0.3, "max": 0.2, "step": 0.05}}}).validated()
+
+
+def _result(train_median, test_median, good_share, windows=4, test_annual=None):
+    return {"train": {"quarters": 20, "window_median": train_median, "annual_return": train_median},
+            "test": {"quarters": 8, "windows": windows, "window_median": test_median if windows else None,
+                     "annual_return": test_annual if test_annual is not None else test_median, "good_share": good_share}}
+
+
+def test_conformity_gap_and_good_share():
+    ok = optimize.conformity(_result(0.15, 0.13, 0.75), 0.03, 0.70)
+    assert ok["passed"] and ok["gap"] == pytest.approx(0.02)
+    gap = optimize.conformity(_result(0.20, 0.12, 0.90), 0.03, 0.70)  # (a) verifica troppo sotto
+    assert not gap["passed"] and not gap["gap_ok"] and gap["share_ok"]
+    share = optimize.conformity(_result(0.12, 0.12, 0.50), 0.03, 0.70)  # (b) poche finestre "buono"
+    assert not share["passed"] and share["gap_ok"] and not share["share_ok"]
+    assert optimize.conformity(_result(0.15, 0.12, 0.70), 0.03, 0.70)["passed"]  # soglie incluse
+    assert optimize.conformity(_result(0.10, 0.18, 0.80), 0.03, 0.70)["passed"]  # verifica migliore: ok
+
+
+def test_conformity_short_or_empty_test():
+    short = optimize.conformity(_result(0.14, None, None, windows=0, test_annual=0.12), 0.03, 0.70)
+    assert short["passed"] and short["test_value"] == 0.12 and short["good_share"] == 1.0
+    weak = optimize.conformity(_result(0.14, None, None, windows=0, test_annual=0.08), 0.03, 0.70)
+    assert not weak["passed"] and not weak["share_ok"]
+    empty = optimize.conformity({"train": {"quarters": 20}, "test": {"quarters": 0}}, 0.03, 0.70)
+    assert not empty["passed"] and empty["reason"]
+
+
+def test_select_first_conforming_in_ranking():
+    ranked = [{"conformity": optimize.conformity(r, 0.03, 0.70)}
+              for r in (_result(0.25, 0.10, 0.6), _result(0.20, 0.18, 0.8), _result(0.18, 0.17, 0.9))]
+    assert optimize.select_conforming(ranked) == 1  # la prima in addestramento non regge, si sceglie la seconda
+    assert optimize.select_conforming(ranked[:1]) is None

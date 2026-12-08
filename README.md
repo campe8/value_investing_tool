@@ -113,11 +113,19 @@ copertura media. Testare sulla lista di oggi (`--universe sp500`) gonfiava i ris
 **da ottimizzare** (intervallo e passo); si scelgono anche il criterio (predefinito: rendimento annuo mediano
 delle finestre T2) e la quota del periodo usata per l'addestramento (predefinita 70%). Con "Ottimizza ed
 esegui backtest" il motore (`vit/optimize.py`) prova tutte le combinazioni se sono poche, altrimenti un
-campione casuale affinato intorno alle migliori; ognuna è un backtest completo. La combinazione migliore si
-sceglie solo sul periodo di **addestramento**, viene salvata nella strategia e si esegue il backtest completo;
-la pagina la confronta, nel periodo di **verifica** (anni mai usati per scegliere), con i parametri
-predefiniti del tool e con l'S&P 500. I processi in parallelo sono limitati dalla memoria libera
-(circa 260 MB ciascuno).
+campione casuale affinato intorno alle migliori; ognuna è un backtest completo. Le combinazioni si ordinano
+per criterio sul solo periodo di **addestramento**; poi si scorre la classifica e si sceglie la prima che
+supera il **test di conformità** sul periodo di **verifica** (anni mai usati per scegliere):
+
+- (a) la mediana delle finestre T2 in verifica non è più bassa di quella in addestramento di oltre N punti
+  (predefinito 3);
+- (b) almeno una quota minima delle finestre di verifica (predefinita 70%) ha rendimento annuo almeno
+  "buono" (≥ 10%).
+
+Se la verifica è più corta di T2 si usa il rendimento annuo del periodo. La combinazione scelta viene salvata
+nella strategia e si esegue il backtest completo; la pagina la confronta con i parametri predefiniti del tool
+e con l'S&P 500. Se nessuna combinazione supera il test, i parametri della strategia **non** cambiano e la
+pagina lo segnala. I processi in parallelo sono limitati dalla memoria libera (circa 260 MB ciascuno).
 
 **Velocità.** Fotografie delle aziende e rendimenti trimestrali sono salvati in `.cache/backtest/`
 (si rigenerano quando cambiano i dati); `backtest.run_many` prova più combinazioni di parametri in

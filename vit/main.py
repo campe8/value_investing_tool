@@ -86,6 +86,8 @@ class SearchIn(BaseModel):
     objective: str = "window_median"
     train_fraction: float = Field(0.7, ge=0.3, le=0.9)
     max_evals: int = Field(200, ge=1, le=2000)
+    max_gap: float = Field(0.03, ge=0, le=0.5, description="test (a): scarto massimo della mediana in verifica")
+    min_good_share: float = Field(0.70, ge=0, le=1, description="test (b): quota minima di finestre almeno 'buono'")
 
 
 class StrategyIn(BaseModel):
@@ -323,7 +325,8 @@ def _optimize_spec(st: dict):
         return optimize.Spec(strategy_id=st["type"], base_params=st["params"], ranges=search.get("ranges") or {},
                              limits=Limits.from_dict(st["limits"]), cfg=_config_for(st),
                              objective=search.get("objective", "window_median"),
-                             train_fraction=search.get("train_fraction", 0.7), max_evals=search.get("max_evals", 200))
+                             train_fraction=search.get("train_fraction", 0.7), max_evals=search.get("max_evals", 200),
+                             max_gap=search.get("max_gap", 0.03), min_good_share=search.get("min_good_share", 0.70))
     except ValueError as e:
         raise HTTPException(422, str(e))
 
@@ -368,9 +371,13 @@ def strategies_run(sid: int):
                                                       "end_date": spec.cfg.end.isoformat(), "values": spec.values})
 
     def finalize(result: dict) -> dict:
-        """Parametri migliori nella strategia e backtest completo con quei parametri."""
+        """Parametri migliori nella strategia e backtest completo con quei parametri.
+        Se nessuna combinazione supera il test di conformità la strategia resta invariata."""
         from . import backtest
         from .strategies import Limits
+
+        if not result.get("robust"):
+            return {"backtest_id": None, "params_updated": False}
 
         current = db.get_strategy(sid)
         data = {k: current[k] for k in db.STRATEGY_FIELDS} | {"params": result["best_params"]}
@@ -380,7 +387,7 @@ def strategies_run(sid: int):
             ds, _ = backtest.load_dataset(backtest.HISTORICAL_SP500, cfg)
         run = backtest.run(current["type"], result["best_params"], ds, cfg, Limits.from_dict(current["limits"]),
                            strategy_ref=sid, extra_config={"optimization_id": oid, "split_date": result["split_date"]})
-        return {"backtest_id": run["id"]}
+        return {"backtest_id": run["id"], "params_updated": True}
 
     try:
         optimize.start(oid, spec, _dataset_lock, on_complete=finalize)

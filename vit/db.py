@@ -583,7 +583,8 @@ def list_optimizations(strategy_ref: int) -> list[dict]:
     with _conn() as c:
         return c.execute("""SELECT id, status, spec, progress, error, created_at, finished_at,
                                    result->'best'->'train'->'window_median' AS best_train_median,
-                                   result->'best'->'test'->'window_median' AS best_test_median
+                                   result->'best'->'test'->'window_median' AS best_test_median,
+                                   (result->>'robust')::boolean AS robust
                             FROM ottimizzazioni WHERE strategy_ref = %s ORDER BY id DESC""", (strategy_ref,)).fetchall()
 
 

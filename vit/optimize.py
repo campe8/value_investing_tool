@@ -38,6 +38,7 @@ OBJECTIVES = {
     "calmar": "Rendimento annuo / perdita massima (rischio)",
 }
 MAX_VALUES_PER_PARAM = 30
+GOOD_RETURN = 0.10      # soglia del giudizio "buono" (rendimento annuo)
 WORKER_MB = 260         # memoria di un processo di calcolo (pacchetto dati + simulazione)
 COMBOS_PER_MIN_PER_WORKER = 5  # combinazioni al minuto per processo (stima)
 RESERVED_MB = 700       # margine lasciato al sistema e agli altri programmi
@@ -137,6 +138,7 @@ def summary(quarters: list[dict], t2_years: float) -> dict:
         return {"quarters": 0}
     m = backtest.metrics(quarters, t2_years)
     w = m["windows"]
+    wr = [x["return"] for x in w["detail"] if x["return"] is not None]
     return {
         "quarters": len(quarters), "start": quarters[0]["date"],
         "annual_return": m["annual_return"], "rating": m["rating"],
@@ -144,7 +146,35 @@ def summary(quarters: list[dict], t2_years: float) -> dict:
         "window_median": w["median"], "window_rating": w["median_rating"], "windows": w["count"],
         "beat_pct": w["beat_benchmark_pct"], "max_drawdown": m["max_drawdown"],
         "avg_positions": m["avg_positions"], "avg_invested": m["avg_invested"],
+        # quota di finestre T2 con giudizio almeno "buono" (per il test di conformità)
+        "good_share": sum(1 for x in wr if x >= GOOD_RETURN) / len(wr) if wr else None,
     }
+
+
+def conformity(r: dict, max_gap: float, min_good_share: float) -> dict:
+    """Test di conformità sul periodo di verifica (finestre mai usate per scegliere):
+    (a) rendimento mediano delle finestre di verifica non inferiore di oltre `max_gap` a quello
+        dell'addestramento;
+    (b) almeno `min_good_share` delle finestre di verifica con giudizio almeno "buono" (≥ 10%).
+    Se la verifica è più corta di T2 (nessuna finestra) si usa il rendimento annuo del periodo."""
+    tr, te = r.get("train") or {}, r.get("test") or {}
+    if not te.get("quarters"):
+        return {"passed": False, "reason": "periodo di verifica vuoto"}
+    windows = te.get("windows") or 0
+    train_v = tr.get("window_median") if tr.get("window_median") is not None else tr.get("annual_return")
+    test_v = te.get("window_median") if windows else te.get("annual_return")
+    gap = None if train_v is None or test_v is None else train_v - test_v
+    gap_ok = gap is not None and gap <= max_gap + 1e-12
+    share = te.get("good_share") if windows else (1.0 if (te.get("annual_return") or -1) >= GOOD_RETURN else 0.0)
+    share_ok = share is not None and share >= min_good_share - 1e-12
+    return {"passed": gap_ok and share_ok, "train_value": train_v, "test_value": test_v, "gap": gap, "gap_ok": gap_ok,
+            "good_share": share, "share_ok": share_ok, "windows": windows}
+
+
+def select_conforming(ranked: list[dict]) -> Optional[int]:
+    """Posizione in classifica (per criterio in addestramento) della prima combinazione che supera
+    il test di conformità; None se nessuna lo supera."""
+    return next((i for i, r in enumerate(ranked) if r["conformity"]["passed"]), None)
 
 
 def objective_value(s: dict, objective: str) -> Optional[float]:
@@ -197,6 +227,8 @@ class Spec:
     objective: str = "window_median"
     train_fraction: float = 0.7
     max_evals: int = 200
+    max_gap: float = 0.03            # test (a): scarto massimo addestramento -> verifica (3 punti)
+    min_good_share: float = 0.70     # test (b): quota minima di finestre di verifica almeno "buono"
     seed: int = 7
     values: dict[str, list[float]] = field(default_factory=dict)
 
@@ -211,6 +243,8 @@ class Spec:
         if not 0.3 <= self.train_fraction <= 0.9:
             raise ValueError("La quota di addestramento deve essere tra il 30% e il 90%")
         self.max_evals = max(1, min(int(self.max_evals), MAX_EVALS))
+        if not 0 <= self.max_gap <= 0.5 or not 0 <= self.min_good_share <= 1:
+            raise ValueError("Test di conformità: scarto tra 0 e 50 punti, quota tra 0% e 100%")
         self.values = {n: param_values(float(r["min"]), float(r["max"]), float(r["step"])) for n, r in self.ranges.items()}
 
 
@@ -276,8 +310,11 @@ def optimize(spec: Spec, ds_path, workers: Optional[int] = None,
     for r in ranked:
         r["objective"] = objective_value(r["train"], spec.objective)
         r["objective_test"] = objective_value(r["test"], spec.objective)
+        r["conformity"] = conformity(r, spec.max_gap, spec.min_good_share)
         del r["params"]
-    best = ranked[0]
+    selected_rank = select_conforming(ranked)
+    robust = selected_rank is not None
+    best = ranked[selected_rank] if robust else ranked[0]
     # Stabilità: media del criterio sui vicini provati della combinazione migliore
     nb_scores = [results[_key(nb)]["objective"] for nb in neighbours(best["combo"], spec.values)
                  if _key(nb) in results and results[_key(nb)]["objective"] is not None]
@@ -289,9 +326,15 @@ def optimize(spec: Spec, ds_path, workers: Optional[int] = None,
             rows.append({"value": v, "best": max(objs) if objs else None,
                          "mean": sum(objs) / len(objs) if objs else None, "count": len(objs)})
         sensitivity[n] = rows
+    top = ranked[:10]
+    if robust and selected_rank >= 10:
+        top = ranked[:9] + [best]  # la combinazione scelta compare sempre nella tabella
     return {
-        "best": best, "best_params": base | best["combo"],
-        "top": ranked[:10], "evaluated": len(ranked), "grid_size": total_grid, "exhaustive": exhaustive,
+        "best": best, "best_params": base | best["combo"] if robust else base,
+        "robust": robust, "selected_rank": selected_rank,
+        "conformity_rules": {"max_gap": spec.max_gap, "min_good_share": spec.min_good_share, "good_return": GOOD_RETURN},
+        "passed_count": sum(1 for r in ranked if r["conformity"]["passed"]),
+        "top": top, "top_ranks": [ranked.index(r) for r in top], "evaluated": len(ranked), "grid_size": total_grid, "exhaustive": exhaustive,
         "split_date": split.isoformat(), "objective": spec.objective,
         "stability": {"neighbours": len(nb_scores), "mean": sum(nb_scores) / len(nb_scores) if nb_scores else None},
         "sensitivity": sensitivity,
@@ -313,6 +356,7 @@ def _evaluate_local(spec: Spec, params: dict, split: date, ds_path) -> dict:
     r["combo"] = {n: params[n] for n in spec.values}
     r["objective"] = objective_value(r["train"], spec.objective)
     r["objective_test"] = objective_value(r["test"], spec.objective)
+    r["conformity"] = conformity(r, spec.max_gap, spec.min_good_share)
     del r["params"]
     return r
 

@@ -319,6 +319,11 @@ table.opt-top .link-btn { white-space: nowrap; }
 .opt-verdict.good { background: var(--good-bg); color: var(--good); }
 .opt-verdict.bad { background: var(--bad-bg); color: var(--bad); }
 table.opt-compare td .badge, table.opt-compare td { white-space: nowrap; }
+.opt-conformity { border-radius: 8px; padding: 12px 14px; margin: 12px 0 6px; background: var(--surface-2); line-height: 1.6; }
+.opt-fail { border-left: 4px solid var(--bad); }
+.opt-fail h2 { color: var(--bad); }
+.opt-box h4 { margin: 16px 0 4px; font-size: 14px; }
+table.opt-top tr.best td { font-weight: 600; background: var(--surface-2); }
 .sens-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
 .sens { background: var(--surface-2); border-radius: 8px; padding: 10px 12px; }
 .sens-title { font-size: 13px; font-weight: 600; margin-bottom: 4px; }
