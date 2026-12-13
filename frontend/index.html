@@ -92,18 +92,20 @@
 
   <!-- STRATEGIE -->
   <section id="tab-strategies" class="panel">
-    <div class="section-head">
-      <div>
-        <h2>Strategie</h2>
-        <p class="hint">Una strategia sceglie i titoli con regole e parametri. Il backtest la prova sul passato: a ogni
+    <div class="strat-layout">
+      <aside class="strat-side">
+        <div class="strat-side-head"><h2>Strategie</h2>
+          <button type="button" id="strat-new" class="primary">+ Nuova</button></div>
+        <div id="strat-list"></div>
+        <p class="side-hint">Una strategia sceglie i titoli con regole e parametri. Il backtest la prova sul passato: a ogni
           data x valuta le aziende con i bilanci del periodo [x − T1, x] noti in quel momento e il prezzo di x, poi
           verifica il risultato sui prezzi da x a x + T2, ribilanciando il portafoglio ogni trimestre.</p>
+      </aside>
+      <div class="strat-main">
+        <div id="strat-editor"><p class="empty-main">Scegli una strategia dall'elenco o creane una nuova.</p></div>
+        <div id="strat-result"></div>
       </div>
-      <button type="button" id="strat-new" class="primary">+ Nuova strategia</button>
     </div>
-    <div id="strat-list"></div>
-    <div id="strat-editor"></div>
-    <div id="strat-result"></div>
   </section>
 
   <!-- METODO -->

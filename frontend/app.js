@@ -690,7 +690,7 @@ window.addEventListener("resize", () => {
 
 // ---------------------------------------------------------------- strategie
 const ratingBadge = (r) => (r ? `<span class="badge r-${esc(r)}">${esc(r)}</span>` : "");
-const strat = { types: null, list: [], editing: null, result: null, chartData: null };
+const strat = { types: null, list: [], editing: null, result: null, chartData: null, running: null };
 
 async function loadStrategyTypes() {
   if (!strat.types) strat.types = await api("/api/strategy-types");
@@ -718,19 +718,17 @@ const fmtDateIt = (s) => (s ? new Date(s + "T00:00:00").toLocaleDateString("it-I
 function renderStrategyList() {
   const el = document.getElementById("strat-list");
   if (!strat.list.length) {
-    el.innerHTML = `<div class="card empty">Nessuna strategia salvata. Crea la prima con <strong>+ Nuova strategia</strong>.</div>`;
+    el.innerHTML = `<p class="empty">Nessuna strategia salvata. Crea la prima con <strong>+ Nuova</strong>.</p>`;
     return;
   }
-  el.innerHTML = `<div class="strat-grid">${strat.list.map((s) => `
-    <button type="button" class="strat-card${strat.editing?.id === s.id ? " active" : ""}" data-sid="${s.id}">
-      <span class="strat-name">${esc(s.name)}</span>
-      <span class="hint">${esc(typeOf(s.type).name)}</span>
-      <span class="strat-meta">T1 ${fmtYears(s.t1_years)} · T2 ${fmtYears(s.t2_years)} · dal ${fmtDateIt(s.start_date)}${s.search ? ` · <span class="opt-tag">ottimizzata</span>` : ""}</span>
-      ${s.last_run_id
-        ? `<span class="strat-res"><strong>${fmtPct(s.last_annual_return)}</strong>/anno ${ratingBadge(s.last_rating)}
-            <span class="hint">S&amp;P 500 ${fmtPct(s.last_benchmark)}</span></span>`
-        : `<span class="hint">Backtest non ancora eseguito</span>`}
-    </button>`).join("")}</div>`;
+  // Una riga per strategia: nome e rendimento annuo; sotto, in piccolo, periodi e S&P 500
+  el.innerHTML = `<ul class="strat-rows">${strat.list.map((s) => `<li>
+    <button type="button" class="strat-row${strat.editing?.id === s.id ? " active" : ""}" data-sid="${s.id}"
+      title="${esc(`${s.name}\n${typeOf(s.type).name}\nT1 ${fmtYears(s.t1_years)} · T2 ${fmtYears(s.t2_years)} · dal ${fmtDateIt(s.start_date)}`)}">
+      <span class="sr-name">${esc(s.name)}</span>
+      <span class="sr-ret">${s.last_run_id ? `${fmtPct(s.last_annual_return)} ${ratingBadge(s.last_rating)}` : '<span class="hint">–</span>'}</span>
+      <span class="sr-meta">T1 ${fmtYears(s.t1_years)} · T2 ${fmtYears(s.t2_years)}${s.search ? " · ottimizzata" : ""}${s.last_run_id ? ` · S&amp;P ${fmtPct(s.last_benchmark)}` : " · non eseguita"}</span>
+    </button></li>`).join("")}</ul>`;
   el.querySelectorAll("[data-sid]").forEach((b) => b.addEventListener("click", () => {
     openEditor(strat.list.find((s) => s.id === Number(b.dataset.sid)));
   }));
@@ -752,9 +750,14 @@ function openEditor(s) {
       ${help ? `<small>${esc(help)}</small>` : ""}</label>`;
 
   const ed = document.getElementById("strat-editor");
-  ed.innerHTML = `<form id="strat-form" class="card">
-    <div class="editor-head"><h2>${s ? "Modifica strategia" : "Nuova strategia"}</h2>
-      ${s ? `<button type="button" class="link-btn danger" id="strat-delete">Elimina</button>` : ""}</div>
+  // Riquadro richiudibile: chiuso se la strategia ha già un risultato, così il risultato si vede subito
+  const open = !s?.id || !s.last_run_id;
+  const summary = s?.id ? `T1 ${fmtYears(s.t1_years)} · T2 ${fmtYears(s.t2_years)} · max ${lim.max_positions} titoli ·
+    pesi ${lim.weighting === "score" ? "proporzionali" : "uguali"}${s.search ? " · ottimizzata" : ""}` : "";
+  ed.innerHTML = `<details class="card editor-box" ${open ? "open" : ""}>
+    <summary><span><h2 style="display:inline">${s?.id ? esc(s.name) : "Nuova strategia"}</h2><span class="sum-params">${summary}</span></span>
+      <span>${s?.id ? `<button type="button" class="link-btn danger" id="strat-delete">Elimina</button> ` : ""}<span class="toggle">Impostazioni</span></span></summary>
+    <form id="strat-form" class="editor-body">
     <div class="form-grid">
       <label class="wide">Nome<input name="name" maxlength="80" required value="${esc(s?.name || "")}" placeholder="es. Qualità e valore, 15 titoli"></label>
       <label class="wide">Tipo di strategia
@@ -803,16 +806,21 @@ function openEditor(s) {
       <button type="submit" data-run="0">Salva</button>
       <span id="strat-msg" class="hint"></span>
     </div>
-  </form>`;
+  </form></details>`;
 
   const form = ed.querySelector("#strat-form");
   form.elements.type.addEventListener("change", () => openEditor({ ...(collectStrategy(form)), id: s?.id }));
   form.addEventListener("submit", (e) => { e.preventDefault(); saveStrategy(form, s?.id, e.submitter?.dataset.run === "1"); });
-  ed.querySelector("#strat-delete")?.addEventListener("click", () => deleteStrategy(s));
+  ed.querySelector("#strat-delete")?.addEventListener("click", (e) => { e.preventDefault(); deleteStrategy(s); });
   bindParamModes(form);
   if (s?.search && s.id && strat.running !== s.id) resumeOptimization(s.id);
   if (s?.id && (s.last_run_id || s.search)) loadLastBacktest(s.id);
-  else if (strat.running !== s?.id) document.getElementById("strat-result").innerHTML = "";
+  // Strategia nuova (o mai eseguita): niente risultati di altre strategie sotto il modulo
+  else if (!s?.id || strat.running !== s.id) {
+    strat.result = null;
+    document.getElementById("strat-result").innerHTML = "";
+  }
+  if (!s?.id) ed.scrollIntoView({ block: "nearest" });
 }
 
 function collectStrategy(form) {
@@ -870,7 +878,7 @@ async function deleteStrategy(s) {
   try {
     await api(`/api/strategies/${s.id}`, null, "DELETE");
     strat.editing = null;
-    document.getElementById("strat-editor").innerHTML = "";
+    document.getElementById("strat-editor").innerHTML = `<p class="empty-main">Scegli una strategia dall'elenco o creane una nuova.</p>`;
     document.getElementById("strat-result").innerHTML = "";
     await openStrategies();
   } catch (e) {
