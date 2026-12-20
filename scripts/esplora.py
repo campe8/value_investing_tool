@@ -69,17 +69,20 @@ def main(ticker: str, as_of: str | None = None, t1: float = 5) -> None:
     print(f"   Rendimento atteso {pct(m['expected_return'])} (minimo {pct(s.target_return)}); "
           f"comprare sotto {num(m['buy_below_price'])}")
 
-    print("\n5. Controlli (✓ superato, ✗ no, · non applicabile)")
-    for cat in ("qualita", "solidita", "valutazione"):
-        print(f"   {cat.upper()}: punteggio {num(r['scores'][cat], 1)}")
+    print("\n5. Indicatori di qualità (punteggio continuo 0-100) e controlli di prezzo (✓ / ✗)")
+    for cat in (*analysis.AREAS, "valutazione"):
+        title = analysis.AREAS.get(cat, "Prezzo e valutazione")
+        print(f"   {title.upper()}: punteggio {num(r['scores'][cat], 1)}")
         for ch in r["checks"]:
-            if ch["category"] == cat:
-                mark = "·" if ch["passed"] is None else "✓" if ch["passed"] else "✗"
-                print(f"     {mark} peso {ch['weight']:<3g} {ch['label']}  (valore: {ch['value']})")
+            if ch["category"] != cat:
+                continue
+            sc = ch.get("score")
+            mark = "  ·" if sc is None else f"{sc * 100:3.0f}" if cat in analysis.AREAS else ("  ✓" if ch["passed"] else "  ✗")
+            print(f"     {mark}  peso {ch['weight']:<3g} {ch['label']}  (valore: {ch['value']}; {ch['threshold']})")
 
     print(f"\n6. Giudizio: {r['verdict']} — {r['verdict_reason']}")
-    print(f"   Soglie: qualità ≥ {s.min_quality:g}, solidità ≥ {s.min_strength:g}")
-
+    print("   Minimi: " + ", ".join(f"{analysis.AREAS[a].lower()} ≥ {getattr(s, analysis.AREA_MIN[a]):g}"
+                                  for a in analysis.AREAS))
 
 if __name__ == "__main__":
     args = sys.argv[1:]

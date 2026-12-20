@@ -1,3 +1,5 @@
+import pytest
+
 from vit.analysis import Settings, analyze, dcf_value, expected_return, price_for_return
 from vit.models import CompanyData, YearData
 from vit.portfolio import build_portfolio
@@ -85,3 +87,42 @@ def test_portfolio_sector_cap():
     p = build_portfolio(results, 100000, "EUR", lambda a, b: 1.0, max_weight=0.3, max_sector=0.35)
     sec_a = sum(pos["target_weight"] for pos in p["positions"] if pos["sector"] == "A")
     assert sec_a <= 0.35 + 1e-6
+
+
+def test_linear_score_both_directions():
+    from vit.analysis import linear_score
+    assert linear_score(0.19, 0.08, 0.30) == pytest.approx(0.5)
+    assert linear_score(0.05, 0.08, 0.30) == 0 and linear_score(0.45, 0.08, 0.30) == 1
+    assert linear_score(0.425, 0.70, 0.15) == pytest.approx(0.5)  # "meno è meglio": capex / cassa operativa
+    assert linear_score(None, 0, 1) is None
+
+
+def test_four_quality_areas_and_continuous_scores():
+    from vit.analysis import AREAS
+    r = analyze(make_company(price=12.0))
+    assert set(AREAS) <= set(r["scores"])
+    assert all(0 <= r["scores"][a] <= 100 for a in AREAS)
+    assert r["scores"]["qualita"] == round(sum(r["scores"][a] for a in AREAS) / 4, 1)
+    roe = next(c for c in r["checks"] if c["id"] == "roe")
+    assert 0 < roe["score"] < 1  # ROE 20%: tra 8% (0) e 30% (1)
+    capex = next(c for c in r["checks"] if c["id"] == "capex_ocf")
+    assert capex["category"] == "business" and abs(capex["value"] - 0.25 / 1.2) < 1e-9
+
+
+def test_area_minimum_blocks_buy():
+    co = make_company(price=12.0)
+    for y in co.years:
+        y.total_debt = 20000  # molto debito
+    r = analyze(co)
+    assert r["scores"]["debt"] < 50
+    assert r["verdict"] == "EVITA" and "livello di indebitamento" in r["verdict_reason"]
+
+
+def test_negative_equity_moves_roe_weight_to_roic():
+    co = make_company(price=12.0)
+    for y in co.years:
+        y.equity = -100
+    r = analyze(co)
+    ids = {c["id"]: c for c in r["checks"]}
+    assert "roe" not in ids and ids["roic"]["weight"] == 4
+    assert ids["debt_equity"]["score"] == 0

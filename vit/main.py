@@ -13,7 +13,7 @@ from dataclasses import asdict
 from datetime import date
 from typing import Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -463,6 +463,67 @@ def strategies_last_backtest(sid: int):
         if o and o["status"] == "completata":
             out["optimization"] = {"id": oid, "spec": o["spec"], "result": o["result"]}
     return _with_names(out)
+
+
+def _selection_context(sid: int, when: Optional[str]):
+    """Strategia, pacchetto dati e data di ribilanciamento per la vista "Selezione al trimestre"."""
+    from . import backtest, selection
+
+    st = _strategy_or_404(sid)
+    try:
+        wanted = date.fromisoformat(when) if when else None
+    except ValueError:
+        raise HTTPException(422, "Data non valida (formato AAAA-MM-GG)")
+    with _dataset_lock:
+        ds, _ = backtest.load_dataset(backtest.HISTORICAL_SP500, _config_for(st))
+    try:
+        d = selection.nearest_date(ds.dates, wanted)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    return st, ds, d
+
+
+@app.get("/api/strategies/{sid}/selection")
+def strategy_selection(sid: int, date_: Optional[str] = Query(None, alias="date")):
+    """Perché la strategia sceglie certi titoli a una data: imbuto delle condizioni e classifica completa.
+    La prima volta per un periodo o un T1 nuovi serve circa un minuto per preparare i dati."""
+    from . import selection, sp500
+
+    st, ds, d = _selection_context(sid, date_)
+    run = db.latest_backtest(sid)
+    held, backtest_info = None, None
+    if run is not None:
+        from .strategies import OBSOLETE_PARAMS
+        # Un backtest con i parametri eliminati è stato calcolato con il vecchio punteggio: non è confrontabile
+        same = not (OBSOLETE_PARAMS & set(run["params"])) and (
+            run["params"] == st["params"] or all(run["params"].get(k) == v for k, v in st["params"].items()))
+        q = next((q for q in run["quarters"] if q["date"] == d.isoformat()), None)
+        if q is not None and same:
+            held = {h["ticker"]: h["weight"] for h in q["holdings"]}
+        backtest_info = {"id": run["id"], "created_at": run["created_at"], "same_params": same}
+    members = sp500.members_at(d)
+    with db._conn() as c:
+        names = {r["ticker"]: r["name"] for r in c.execute(
+            "SELECT ticker, name FROM companies WHERE ticker = ANY(%s)", (sorted(members),)).fetchall()}
+    try:
+        out = selection.explain(st, ds, d, held, members, names)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    return out | {"backtest": backtest_info, "weights_from_backtest": held is not None}
+
+
+@app.get("/api/strategies/{sid}/selection/{ticker}")
+def strategy_selection_company(sid: int, ticker: str, date_: Optional[str] = Query(None, alias="date")):
+    """Analisi completa di un titolo com'era alla data, con i parametri della strategia."""
+    from . import selection
+
+    st, ds, d = _selection_context(sid, date_)
+    try:
+        return selection.company_detail(st, ds, d, ticker.upper())
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(422, str(e))
 
 
 def _with_names(result: dict) -> dict:

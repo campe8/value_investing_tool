@@ -31,7 +31,7 @@ from typing import Optional
 
 from . import statement_fields
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 MAX_IDENTIFIER = 63  # limite di PostgreSQL per i nomi di colonna
 
 
@@ -252,6 +252,15 @@ def _init_schema(c) -> None:
         _columns[table] = _existing_columns(c, table)
         _add_columns(c, table, cols)
     c.execute(sec_views_sql())
+    if version < 7:
+        # v7: revisione dei parametri delle strategie. Le ipotesi di valutazione diventano fisse e i
+        # minimi di qualità e solidità sono sostituiti dalle quattro aree: si tolgono dalle strategie
+        # salvate (valgono i nuovi predefiniti) e dagli intervalli da ottimizzare.
+        old = "- 'discount_rate' - 'max_growth' - 'terminal_growth' - 'exit_multiple' - 'min_quality' - 'min_strength'"
+        c.execute(f"UPDATE strategie SET params = params {old}")
+        c.execute(f"UPDATE strategie SET search = jsonb_set(search, '{{ranges}}', (search->'ranges') {old}) "
+                  "WHERE search IS NOT NULL AND search ? 'ranges'")
+        c.execute("UPDATE strategie SET search = NULL WHERE search IS NOT NULL AND (search->'ranges') = '{}'::jsonb")
     c.execute("INSERT INTO schema_info (id, version) VALUES (1, %s) "
               "ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version", (SCHEMA_VERSION,))
 

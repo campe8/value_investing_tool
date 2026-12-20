@@ -35,6 +35,8 @@ function fmtCheckValue(c, cur) {
     case "years": return v == null ? "–" : `${v} anni`;
     case "years_num": return v == null ? "–" : v === 0 ? "cassa netta" : `${fmtNum(v, 1)} anni`;
     case "money": return fmtMoney(v, cur);
+    case "share": return v == null ? "–" : `${fmtPct(v, 0)} degli anni`;
+    case "pts": return v == null ? "–" : `${fmtNum(v * 100, 1)} punti`;
     default: return fmtNum(v);
   }
 }
@@ -87,15 +89,27 @@ function scoreBar(label, v) {
     <div class="bar"><span style="width:${v ?? 0}%;background:${color}"></span></div></div>`;
 }
 
+const AREA_LABELS = {
+  business: "Qualità del business", earnings: "Crescita e stabilità degli utili",
+  debt: "Livello di indebitamento", balance: "Solidità patrimoniale",
+};
+const AREA_SHORT = { business: "Business", earnings: "Utili", debt: "Debito", balance: "Patrimonio" };
+const AREA_MIN = { business: "min_business", earnings: "min_earnings", debt: "min_debt", balance: "min_balance" };
+
 function renderChecks(checks, cat, cur) {
   const items = checks.filter((c) => c.category === cat);
   if (!items.length) return "";
   return items.map((c) => {
-    const icon = c.passed === true ? `<span class="icon ok">✓</span>` : c.passed === false ? `<span class="icon ko">✗</span>` : `<span class="icon na">–</span>`;
-    return `<div class="check">${icon}
-      <div><span class="lbl">${esc(c.label)}</span><span class="src">${esc(c.source)}</span>
+    const continuous = cat in AREA_LABELS;
+    const sc = c.score;
+    const icon = continuous
+      ? `<span class="icon sc ${sc == null ? "na" : sc >= 0.67 ? "ok" : sc >= 0.34 ? "mid" : "ko"}" title="punteggio ${sc == null ? "non calcolabile" : fmtNum(sc, 2)}">${sc == null ? "–" : fmtNum(sc * 100, 0)}</span>`
+      : c.passed === true ? `<span class="icon ok">✓</span>` : c.passed === false ? `<span class="icon ko">✗</span>` : `<span class="icon na">–</span>`;
+    return `<div class="check${continuous ? " scored" : ""}">${icon}
+      <div><span class="lbl">${esc(c.label)}</span><span class="src">${esc(c.source)}</span><span class="w">peso ${fmtNum(c.weight, 1)}</span>
+        ${continuous && sc != null ? `<div class="sc-bar"><span style="width:${Math.round(sc * 100)}%"></span></div>` : ""}
         <div class="exp">${esc(c.explanation)}</div></div>
-      <div class="v">${fmtCheckValue(c, cur)}${c.threshold ? `<small>soglia ${esc(c.threshold)}</small>` : ""}${c.weight === 0 ? "<small>informativo</small>" : ""}</div>
+      <div class="v">${fmtCheckValue(c, cur)}${c.threshold ? `<small>${continuous ? "" : "soglia "}${esc(c.threshold)}</small>` : ""}${c.weight === 0 ? "<small>informativo</small>" : ""}</div>
     </div>`;
   }).join("");
 }
@@ -134,16 +148,15 @@ function renderAnalysis(r) {
   if (r.verdict === "DATI INSUFFICIENTI") return html;
 
   html += `<div class="card"><h2>Punteggi</h2><div class="scores">
-    ${scoreBar("Qualità del business", s.qualita)}${scoreBar("Solidità finanziaria", s.solidita)}
-    ${scoreBar("Convenienza del prezzo", s.valutazione)}${scoreBar("Totale", s.totale)}</div></div>`;
+    ${Object.entries(AREA_LABELS).map(([k, label]) => scoreBar(label, s[k])).join("")}
+    ${scoreBar("Qualità (media delle 4 aree)", s.qualita)}${scoreBar("Convenienza del prezzo", s.valutazione)}</div>
+    <p class="hint">Ogni indicatore vale da 0 a 100 in modo continuo tra un livello insufficiente e uno ottimo;
+      il punteggio di un'area è la media pesata dei suoi indicatori.</p></div>`;
 
-  html += `<div class="grid-2">
-    <div class="card"><h2>Qualità del business</h2>${renderChecks(r.checks, "qualita", cur)}</div>
-    <div>
-      <div class="card"><h2>Solidità finanziaria</h2>${renderChecks(r.checks, "solidita", cur)}</div>
-      <div class="card"><h2>Prezzo e valutazione</h2>${renderChecks(r.checks, "valutazione", cur)}</div>
-    </div>
-  </div>`;
+  html += `<div class="grid-areas">
+    ${Object.entries(AREA_LABELS).map(([k, label]) => `<div class="card"><h2>${label} · ${fmtNum(s[k], 0)}</h2>${renderChecks(r.checks, k, cur)}</div>`).join("")}
+  </div>
+  <div class="card"><h2>Prezzo e valutazione</h2>${renderChecks(r.checks, "valutazione", cur)}</div>`;
 
   const gd = m.growth_detail || {};
   html += `<div class="card"><h2>Come è stata stimata la crescita</h2>
@@ -231,7 +244,7 @@ function renderScreen(data) {
   html += `<div class="card"><div class="table-wrap"><table><thead><tr>
     <th>Titolo</th><th>Giudizio</th><th class="num">Prezzo</th><th class="num">Valore intrinseco</th>
     <th class="num">Margine sicurezza</th><th class="num">Rend. atteso</th><th class="num">Prezzo max acquisto</th>
-    <th class="num">Qualità</th><th class="num">Solidità</th><th class="num">Totale</th></tr></thead><tbody>
+    ${Object.values(AREA_SHORT).map((l) => `<th class="num">${l}</th>`).join("")}<th class="num">Qualità</th><th class="num">Totale</th></tr></thead><tbody>
     ${data.results.map((r) => `<tr class="clickable" data-ticker="${esc(r.ticker)}">
       <td><strong>${esc(r.ticker)}</strong><br><span class="hint">${esc(r.name)}</span></td>
       <td>${badge(r.verdict)}</td>
@@ -240,8 +253,8 @@ function renderScreen(data) {
       <td class="num ${cls(r.metrics.margin_of_safety)}">${fmtPct(r.metrics.margin_of_safety)}</td>
       <td class="num">${fmtPct(r.metrics.expected_return)}</td>
       <td class="num">${fmtMoney(r.metrics.buy_below_price, r.currency)}</td>
+      ${Object.keys(AREA_SHORT).map((k) => `<td class="num">${fmtNum(r.scores[k], 0)}</td>`).join("")}
       <td class="num">${fmtNum(r.scores.qualita, 0)}</td>
-      <td class="num">${fmtNum(r.scores.solidita, 0)}</td>
       <td class="num"><strong>${fmtNum(r.scores.totale, 0)}</strong></td></tr>`).join("")}
     </tbody></table></div><p class="hint">Clicca su una riga per l'analisi completa.</p></div>`;
   if (data.errors.length) {
@@ -690,7 +703,7 @@ window.addEventListener("resize", () => {
 
 // ---------------------------------------------------------------- strategie
 const ratingBadge = (r) => (r ? `<span class="badge r-${esc(r)}">${esc(r)}</span>` : "");
-const strat = { types: null, list: [], editing: null, result: null, chartData: null, running: null };
+const strat = { types: null, list: [], editing: null, result: null, chartData: null, running: null, selecting: null };
 
 async function loadStrategyTypes() {
   if (!strat.types) strat.types = await api("/api/strategy-types");
@@ -704,7 +717,13 @@ async function openStrategies(selectId = null) {
     strat.list = await api("/api/strategies");
     renderStrategyList();
     const wanted = strat.list.find((x) => x.id === selectId);
-    if (wanted) openEditor(wanted);
+    if (wanted && strat.pendingSelection != null) {
+      const d = strat.pendingSelection;
+      strat.pendingSelection = null;
+      strat.selecting = wanted.id;
+      openEditor(wanted);
+      openSelection(wanted.id, d);
+    } else if (wanted) openEditor(wanted);
     else if (!strat.list.length && !strat.editing) openEditor(null);
   } catch (e) {
     listEl.innerHTML = `<div class="error">${esc(e.message)}</div>`;
@@ -741,6 +760,7 @@ function openEditor(s) {
   const T = strat.types;
   const type = typeOf(s?.type || T.types[0].id);
   const lim = { ...T.limits, ...(s?.limits || {}) };
+  if (strat.selecting !== s?.id) strat.selecting = null;
   strat.editing = s;
   renderStrategyList();
   const pval = (p) => (s?.params?.[p.name] ?? p.default);
@@ -888,12 +908,12 @@ async function deleteStrategy(s) {
 
 async function loadLastBacktest(sid) {
   const out = document.getElementById("strat-result");
-  if (strat.running === sid) return;
+  if (strat.running === sid || strat.selecting === sid) return;
   const [r, opts] = await Promise.all([
     api(`/api/strategies/${sid}/backtest`).catch(() => null),
     api(`/api/strategies/${sid}/optimizations`).catch(() => []),
   ]);
-  if (strat.running === sid || strat.editing?.id !== sid) return;
+  if (strat.running === sid || strat.selecting === sid || strat.editing?.id !== sid) return;
   // Ultima ottimizzazione completata senza combinazioni conformi, più recente dell'ultimo backtest
   const last = opts.find((x) => x.status === "completata");
   let failed = null;
@@ -1267,6 +1287,7 @@ function renderLedger(idx) {
         <button type="button" id="ledger-prev" ${idx === 0 ? "disabled" : ""} aria-label="Trimestre precedente">◀</button>
         <select id="ledger-q">${ledger.map((x, i) => `<option value="${i}" ${i === idx ? "selected" : ""}>${quarterLabel(x.q.date)}</option>`).join("")}</select>
         <button type="button" id="ledger-next" ${idx === ledger.length - 1 ? "disabled" : ""} aria-label="Trimestre successivo">▶</button>
+        <button type="button" class="primary" id="ledger-why" title="Imbuto delle condizioni e classifica di tutti i titoli a questa data">Perché questi titoli?</button>
       </div>
     </div>
     <div class="ledger-summary">
@@ -1305,6 +1326,9 @@ function renderLedger(idx) {
   box.querySelector("#ledger-q").addEventListener("change", (e) => renderLedger(Number(e.target.value)));
   box.querySelector("#ledger-prev").addEventListener("click", () => renderLedger(idx - 1));
   box.querySelector("#ledger-next").addEventListener("click", () => renderLedger(idx + 1));
+  box.querySelector("#ledger-why").addEventListener("click", () => {
+    if (strat.editing?.id) location.hash = `strategie/${strat.editing.id}/selezione/${q.date}`;
+  });
   box.querySelector("#ledger-capital").addEventListener("change", (e) => {
     const v = Number(e.target.value);
     if (v > 0) {
@@ -1624,14 +1648,232 @@ function sensitivityChart(rows, fmtX, fmtY, bestValue) {
 }
 
 
+
+// ---------------------------------------------------------------- selezione al trimestre
+// Perché la strategia sceglie certi titoli a una data: imbuto delle condizioni, classifica di tutti
+// i componenti dell'indice e, cliccando un titolo, la sua analisi completa com'era a quella data.
+const SEL_FILTERS = {
+  scelto: "Scelti", compra: "COMPRA non scelti", near: "Esclusi per una sola condizione",
+  escluso: "Esclusi", nodata: "Senza dati", all: "Tutti",
+};
+const SEL_COLS = [
+  ["rank", "#", true], ["ticker", "Titolo", false], ["sector", "Settore", false],
+  ["business", "Business", true], ["earnings", "Utili", true], ["debt", "Debito", true], ["balance", "Patrimonio", true],
+  ["margin", "Margine sic.", true], ["expected", "Rend. atteso", true],
+  ["score", "Punteggio", true], ["weight", "Peso", true], ["status", "Esito", false],
+];
+
+async function openSelection(sid, when) {
+  strat.selecting = sid;
+  const out = document.getElementById("strat-result");
+  out.innerHTML = `<div class="card loading">Analisi di tutti i titoli dell'indice alla data… (la prima volta per un nuovo periodo o T1 serve circa un minuto)</div>`;
+  out.scrollIntoView({ block: "nearest" });
+  try {
+    const data = await api(`/api/strategies/${sid}/selection${when ? `?date=${encodeURIComponent(when)}` : ""}`);
+    if (strat.selecting !== sid) return;
+    strat.sel = { sid, data, filter: strat.sel?.filter || "scelto", sort: strat.sel?.sort || null, q: "" };
+    renderSelection();
+  } catch (e) {
+    if (strat.selecting === sid) out.innerHTML = `<div class="error">${esc(e.message)}</div>`;
+  }
+}
+
+function closeSelection() {
+  const sid = strat.selecting;
+  strat.selecting = null;
+  history.replaceState(null, "", `#strategie/${sid}`);
+  loadLastBacktest(sid);
+}
+
+function selRows() {
+  const { data, filter, sort, q } = strat.sel;
+  let rows = data.rows.filter((x) => filter === "all" ? true : filter === "near" ? x.near_miss
+    : filter === "nodata" ? x.status === "senza dati" : x.status === filter);
+  if (q) {
+    const k = q.toLowerCase();
+    rows = rows.filter((x) => x.ticker.toLowerCase().includes(k) || (x.name || "").toLowerCase().includes(k));
+  }
+  if (sort) {
+    const { key, dir } = sort;
+    const val = (x) => (key === "ticker" || key === "sector" || key === "status" ? (x[key] || "") : x[key]);
+    rows = [...rows].sort((a, b) => {
+      const va = val(a), vb = val(b);
+      if (va == null && vb == null) return 0;
+      if (va == null) return 1;
+      if (vb == null) return -1;
+      return (typeof va === "string" ? va.localeCompare(vb) : va - vb) * dir;
+    });
+  }
+  return rows;
+}
+
+function selCount(filter) {
+  const rows = strat.sel.data.rows;
+  return filter === "all" ? rows.length : filter === "near" ? rows.filter((x) => x.near_miss).length
+    : filter === "nodata" ? rows.filter((x) => x.status === "senza dati").length : rows.filter((x) => x.status === filter).length;
+}
+
+function renderSelection() {
+  const { data } = strat.sel;
+  const out = document.getElementById("strat-result");
+  const th = data.thresholds;
+  const i = data.dates.indexOf(data.date);
+  const top = data.funnel[0].count || 1;
+  const fnLabel = (f) => ({ ...Object.fromEntries(Object.entries(AREA_LABELS).map(([k, l]) => [k, `${l} ≥ ${fmtNum(th[k], 0)}`])),
+    margin: `Margine di sicurezza ≥ ${fmtPct(th.margin, 0)}`, expected: `Rendimento atteso ≥ ${fmtPct(th.expected, 0)}` }[f.key] || f.label);
+  const funnel = data.funnel.map((f, k) => {
+    const drop = k ? data.funnel[k - 1].count - f.count : 0;
+    return `<div class="fn-row${f.key === "expected" ? " fn-buy" : ""}${f.key === "chosen" ? " fn-chosen" : ""}">
+      <span class="fn-label" title="${esc(fnLabel(f))}">${esc(fnLabel(f))}${f.key === "expected" ? ' <span class="hint">→ COMPRA</span>' : ""}</span>
+      <span class="fn-bar"><span style="width:${Math.max(0.5, (100 * f.count) / top)}%"></span></span>
+      <span class="fn-count">${f.count}</span><span class="fn-drop">${drop > 0 ? `−${drop}` : ""}</span></div>`;
+  }).join("");
+  // condizione che esclude più titoli (tra quelle del giudizio)
+  const steps = data.funnel.slice(2, -1).map((f, k) => ({ f, drop: data.funnel[k + 1].count - f.count }));
+  const worst = steps.reduce((a, b) => (b.drop > a.drop ? b : a), steps[0]);
+  const bt = data.backtest;
+  out.innerHTML = `<div class="card sel-head">
+    <div class="company-head"><div><h2>Selezione al trimestre · ${quarterLabel(data.date)}</h2>
+      <div class="sub">Analisi di ogni componente dell'S&amp;P 500 con i dati disponibili al ${fmtDateIt(data.date)} e i parametri attuali della strategia</div></div>
+      <div class="ledger-nav">
+        <button type="button" id="sel-prev" ${i <= 0 ? "disabled" : ""} aria-label="Trimestre precedente">◀</button>
+        <select id="sel-date">${data.dates.map((d) => `<option value="${d}" ${d === data.date ? "selected" : ""}>${quarterLabel(d)}</option>`).join("")}</select>
+        <button type="button" id="sel-next" ${i >= data.dates.length - 1 ? "disabled" : ""} aria-label="Trimestre successivo">▶</button>
+        <button type="button" id="sel-close">← Torna al backtest</button>
+      </div></div>
+    <div class="sel-grid">
+      <div class="funnel">${funnel}</div>
+      <div class="sel-notes">
+        <p>La condizione che esclude più titoli è <strong>${esc(fnLabel(worst.f).toLowerCase())}</strong> (−${worst.drop}).</p>
+        <p class="hint">Ogni riga conta i titoli che superano quella condizione e tutte le precedenti; a destra quanti ne perde.
+          Tra i COMPRA si scelgono i primi per punteggio = rendimento atteso × qualità / 100 (qualità = media delle 4 aree).</p>
+        <p class="hint">${data.weights_from_backtest
+          ? `Pesi effettivi dal backtest del ${new Date(bt.created_at).toLocaleDateString("it-IT")}.${bt.same_params ? "" : " <strong>Attenzione:</strong> il backtest è stato eseguito con parametri diversi da quelli attuali."}`
+          : bt && !bt.same_params
+            ? "L'ultimo backtest è stato eseguito con parametri o punteggi diversi da quelli attuali: pesi obiettivo ricalcolati con le regole di oggi. Rilancia il backtest per aggiornarlo."
+            : "Nessun backtest salvato per questa data: i pesi sono quelli obiettivo."}</p>
+      </div>
+    </div>
+  </div>
+  <div id="sel-detail"></div>
+  <div class="card">
+    <h2>Classifica dei titoli</h2>
+    <div class="table-tools">
+      <div class="seg">${Object.entries(SEL_FILTERS).map(([k, v]) =>
+        `<button type="button" data-filter="${k}" class="${strat.sel.filter === k ? "on" : ""}">${esc(v)} (${selCount(k)})</button>`).join("")}</div>
+      <input type="search" id="sel-q" placeholder="Cerca ticker o nome" value="${esc(strat.sel.q)}">
+    </div>
+    <div id="sel-table"></div>
+    <p class="hint">Verde: supera la soglia della strategia; rosso: no. Clicca un titolo per vederne l'analisi completa a quella data.</p>
+  </div>`;
+  renderSelTable();
+  const go = (d) => { location.hash = `strategie/${strat.sel.sid}/selezione/${d}`; };
+  out.querySelector("#sel-prev").addEventListener("click", () => go(data.dates[i - 1]));
+  out.querySelector("#sel-next").addEventListener("click", () => go(data.dates[i + 1]));
+  out.querySelector("#sel-date").addEventListener("change", (e) => go(e.target.value));
+  out.querySelector("#sel-close").addEventListener("click", closeSelection);
+  out.querySelectorAll("[data-filter]").forEach((b) => b.addEventListener("click", () => {
+    strat.sel.filter = b.dataset.filter;
+    out.querySelectorAll("[data-filter]").forEach((x) => x.classList.toggle("on", x === b));
+    renderSelTable();
+  }));
+  out.querySelector("#sel-q").addEventListener("input", (e) => { strat.sel.q = e.target.value.trim(); renderSelTable(); });
+}
+
+function renderSelTable() {
+  const box = document.getElementById("sel-table");
+  const rows = selRows(), { sort } = strat.sel;
+  const okCell = (x, k, txt) => `<td class="num ${x.ok?.[k] ? "pos" : x[k] == null ? "" : "neg"}">${txt}</td>`;
+  const arrow = (k) => (sort?.key === k ? (sort.dir > 0 ? " ▲" : " ▼") : "");
+  const status = (x) => x.status === "scelto" ? '<span class="act act-compra">scelto</span>'
+    : x.status === "compra" ? `<span class="act act-aumenta">COMPRA</span> <span class="hint">${esc(x.reason)}</span>`
+    : x.status === "senza dati" ? `<span class="hint">${esc(x.reason)}</span>`
+    : `<span class="act act-vendi">escluso</span> <span class="hint">${esc(x.reason)}</span>`;
+  box.innerHTML = rows.length ? `<div class="table-wrap sel-wrap"><table class="sel-table">
+    <thead><tr>${SEL_COLS.map(([k, label, num]) => `<th class="${num ? "num " : ""}sortable" data-sort="${k}">${label}${arrow(k)}</th>`).join("")}</tr></thead>
+    <tbody>${rows.map((x) => `<tr class="${x.status === "senza dati" ? "" : "clickable"}" data-t="${esc(x.ticker)}" data-nodata="${x.status === "senza dati" ? 1 : ""}">
+      <td class="num">${x.rank ?? ""}</td>
+      <td><strong>${esc(x.ticker)}</strong> <span class="co-name-inline">${esc(x.name || "")}</span></td>
+      <td class="hint">${esc(x.sector || "")}</td>
+      ${Object.keys(AREA_LABELS).map((k) => okCell(x, k, fmtNum(x[k], 0))).join("")}
+      ${okCell(x, "margin", fmtPct(x.margin, 0))}${okCell(x, "expected", fmtPct(x.expected, 1))}
+      <td class="num">${x.score == null ? "" : fmtNum(x.score * 100, 1)}</td>
+      <td class="num">${x.weight ? `<strong>${fmtPct(x.weight, 1)}</strong>` : ""}</td>
+      <td>${status(x)}</td></tr>`).join("")}</tbody></table></div>`
+    : '<p class="hint">Nessun titolo in questo gruppo.</p>';
+  box.querySelectorAll("[data-sort]").forEach((th) => th.addEventListener("click", () => {
+    const k = th.dataset.sort, num = SEL_COLS.find((c) => c[0] === k)[2];
+    const cur = strat.sel.sort;
+    strat.sel.sort = cur?.key === k ? { key: k, dir: -cur.dir } : { key: k, dir: num && k !== "rank" ? -1 : 1 };
+    renderSelTable();
+  }));
+  box.querySelectorAll("tr[data-t]").forEach((tr) => {
+    if (!tr.dataset.nodata) tr.addEventListener("click", () => openSelDetail(tr.dataset.t));
+  });
+}
+
+async function openSelDetail(ticker) {
+  const { sid, data } = strat.sel;
+  const box = document.getElementById("sel-detail");
+  box.innerHTML = `<div class="card loading">Analisi di ${esc(ticker)} al ${fmtDateIt(data.date)}…</div>`;
+  box.scrollIntoView({ behavior: "smooth", block: "start" });
+  try {
+    const r = await api(`/api/strategies/${sid}/selection/${encodeURIComponent(ticker)}?date=${data.date}`);
+    const row = data.rows.find((x) => x.ticker === ticker);
+    box.innerHTML = renderSelDetail(r, row, data.params);
+    box.querySelector("#sel-detail-close").addEventListener("click", () => { box.innerHTML = ""; });
+  } catch (e) {
+    box.innerHTML = `<div class="error">${esc(e.message)}</div>`;
+  }
+}
+
+// Analisi di un titolo com'era a una data (come "Analizza titolo", con i parametri della strategia)
+function renderSelDetail(r, row, p) {
+  const m = r.metrics || {}, s = r.scores || {}, cur = r.currency, gd = m.growth_detail || {};
+  const head = `<div class="company-head"><div><h2>${esc(r.ticker)} · ${esc(r.name || "")} · al ${fmtDateIt(r.as_of)}</h2>
+      <div class="sub">${esc([r.sector, r.industry].filter(Boolean).join(" · "))} · prezzo ${fmtMoney(r.price, cur)} ·
+        bilanci ${r.history.length ? `${r.history[0].year}–${r.history.at(-1).year}` : "–"} · ${row ? esc(row.status === "scelto" ? "scelto" : row.status === "compra" ? `COMPRA, ${row.reason}` : row.reason ? `escluso: ${row.reason}` : "") : ""}</div></div>
+      <div class="ledger-nav">${badge(r.verdict)}<button type="button" id="sel-detail-close">Chiudi</button></div></div>`;
+  if (r.verdict === "DATI INSUFFICIENTI") return `<div class="card">${head}<p class="hint">${esc(r.verdict_reason)}</p></div>`;
+  return `<div class="card sel-detail">${head}
+    <div class="kpis">
+      ${Object.entries(AREA_LABELS).map(([k, l]) => `<div class="kpi"><div class="lbl">${l} (min ${fmtNum(p[AREA_MIN[k]], 0)})</div>
+        <div class="val ${(s[k] ?? 0) >= p[AREA_MIN[k]] ? "pos" : "neg"}">${fmtNum(s[k], 0)}</div></div>`).join("")}
+      <div class="kpi"><div class="lbl">Margine di sicurezza (min ${fmtPct(p.min_margin_of_safety, 0)})</div><div class="val ${m.margin_of_safety >= p.min_margin_of_safety ? "pos" : "neg"}">${fmtPct(m.margin_of_safety)}</div></div>
+      <div class="kpi"><div class="lbl">Rendimento atteso (min ${fmtPct(p.target_return, 0)})</div><div class="val ${m.expected_return >= p.target_return ? "pos" : "neg"}">${fmtPct(m.expected_return)}</div></div>
+      <div class="kpi"><div class="lbl">Valore intrinseco</div><div class="val">${fmtMoney(m.intrinsic_value, cur)}</div><div class="sub">prezzo ${fmtMoney(r.price, cur)}</div></div>
+      <div class="kpi"><div class="lbl">Crescita usata</div><div class="val">${fmtPct(m.growth_used)}</div><div class="sub">tetto ${fmtPct(r.settings?.max_growth, 0)}</div></div>
+    </div>
+    <p class="hint" style="margin-top:6px">Crescita: ricavi ${fmtPct(gd.revenue_cagr)}, utile per azione ${fmtPct(gd.eps_cagr)}, owner earnings ${fmtPct(gd.owner_earnings_cagr)},
+      sostenibile ${fmtPct(gd.sustainable_growth)}. Base dei flussi: ${esc(m.base_label || "")} = ${fmtMoney(m.owner_earnings_per_share, cur)} per azione;
+      ipotesi fisse: tasso di sconto ${fmtPct(r.settings?.discount_rate, 0)}, crescita perpetua ${fmtPct(r.settings?.terminal_growth, 0)},
+      multiplo di uscita ${fmtNum(r.settings?.exit_multiple, 0)}.</p>
+    <div class="grid-3">
+      ${Object.entries(AREA_LABELS).map(([k, l]) => `<div><h3>${l} · ${fmtNum(s[k], 0)}</h3>${renderChecks(r.checks, k, cur)}</div>`).join("")}
+      <div><h3>Prezzo e valutazione</h3>${renderChecks(r.checks, "valutazione", cur)}</div>
+    </div>
+    <details><summary>Bilanci usati (${r.history.length} anni)</summary><div class="table-wrap"><table>
+      <thead><tr><th>Anno</th><th class="num">Ricavi</th><th class="num">Utile netto</th><th class="num">EPS</th>
+        <th class="num">Free cash flow</th><th class="num">Margine lordo</th><th class="num">Margine operativo</th>
+        <th class="num">ROE</th><th class="num">ROIC</th><th class="num">Debito</th><th class="num">Azioni</th></tr></thead><tbody>
+      ${r.history.map((h) => `<tr><td>${h.year}</td><td class="num">${fmtBig(h.revenue)}</td><td class="num">${fmtBig(h.net_income)}</td>
+        <td class="num">${fmtNum(h.eps)}</td><td class="num">${fmtBig(h.fcf)}</td><td class="num">${fmtPct(h.gross_margin)}</td>
+        <td class="num">${fmtPct(h.operating_margin)}</td><td class="num">${fmtPct(h.roe)}</td><td class="num">${fmtPct(h.roic)}</td>
+        <td class="num">${fmtBig(h.debt)}</td><td class="num">${fmtBig(h.shares)}</td></tr>`).join("")}
+      </tbody></table></div></details>
+  </div>`;
+}
+
 // ---------------------------------------------------------------- init
 loadUniverses();
 // Indirizzi diretti: #bilancio/KO, #prezzi/KO, #analisi/KO
 const HASH_VIEWS = { bilancio: (t) => runStatements(t), prezzi: (t) => runPrices(t), analisi: (t) => runAnalyze(t) };
 function openFromHash() {
-  const [view, ticker, extra] = decodeURIComponent(location.hash.slice(1)).split("/");
+  const [view, ticker, extra, more] = decodeURIComponent(location.hash.slice(1)).split("/");
   if (view === "strategie") {
-    strat.pendingHolding = extra ? extra.toUpperCase() : null;
+    const sel = extra === "selezione";
+    strat.pendingSelection = sel ? (more || "") : null;
+    strat.pendingHolding = extra && !sel ? extra.toUpperCase() : null;
     showTab("strategies"); openStrategies(Number(ticker) || null); return true;
   }
   if (HASH_VIEWS[view] && ticker) { HASH_VIEWS[view](ticker); return true; }

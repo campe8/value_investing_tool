@@ -28,8 +28,21 @@ class Settings:
     terminal_growth: float = 0.03
     exit_multiple: float = 15.0  # multiplo owner earnings a cui si ipotizza di rivendere
     horizon_years: int = 10
-    min_quality: float = 65.0
-    min_strength: float = 60.0
+    # Punteggi minimi (0-100) delle quattro aree di qualità
+    min_business: float = 60.0   # qualità del business (redditività)
+    min_earnings: float = 60.0   # crescita e stabilità degli utili
+    min_debt: float = 50.0       # livello di indebitamento (100 = poco debito)
+    min_balance: float = 50.0    # solidità patrimoniale
+
+
+# Aree di qualità: ognuna ha un punteggio 0-100 e un minimo nella strategia
+AREAS = {
+    "business": "Qualità del business",
+    "earnings": "Crescita e stabilità degli utili",
+    "debt": "Livello di indebitamento",
+    "balance": "Solidità patrimoniale",
+}
+AREA_MIN = {"business": "min_business", "earnings": "min_earnings", "debt": "min_debt", "balance": "min_balance"}
 
 
 # --------------------------------------------------------------------------- utilità
@@ -192,8 +205,40 @@ def estimate_growth(co: CompanyData, s: Settings) -> tuple[float, dict]:
 
 def _check(cid, category, source, label, value, passed, weight, explanation, fmt="pct", threshold=""):
     return {"id": cid, "category": category, "source": source, "label": label, "value": value,
-            "passed": passed, "weight": weight, "explanation": explanation, "format": fmt,
-            "threshold": threshold}
+            "passed": passed, "score": None if passed is None else float(passed), "weight": weight,
+            "explanation": explanation, "format": fmt, "threshold": threshold}
+
+
+def linear_score(value: Optional[float], zero: float, one: float) -> Optional[float]:
+    """0 al livello "insufficiente" (`zero`), 1 al livello "ottimo" (`one`), lineare in mezzo e limitato
+    a [0, 1]. Funziona in entrambi i versi: per gli indicatori "meno è meglio" `one` è minore di `zero`."""
+    if value is None:
+        return None
+    return min(1.0, max(0.0, (value - zero) / (one - zero)))
+
+
+_FMT_LIMIT = {"pct": lambda v: f"{v * 100:g}%", "x": lambda v: f"{v:g}x", "num": lambda v: f"{v:g}",
+              "years_num": lambda v: f"{v:g} anni", "pts": lambda v: f"{v * 100:g} punti"}
+
+
+def _scored(cid, area, source, label, value, weight, zero, one, explanation, fmt="pct", score=None, note=""):
+    """Indicatore di un'area di qualità con punteggio continuo da 0 a 1 (vedi `linear_score`)."""
+    if zero is None:  # punteggio già calcolato (quote di anni)
+        threshold = note
+    else:
+        if score is None:
+            score = linear_score(value, zero, one)
+        f = _FMT_LIMIT.get(fmt, _FMT_LIMIT["num"])
+        lo, hi = ("≤", "≥") if one > zero else ("≥", "≤")
+        threshold = f"0 se {lo} {f(zero)} · 1 se {hi} {f(one)}"
+    return {"id": cid, "category": area, "source": source, "label": label, "value": value, "score": score,
+            "passed": None if score is None else score >= 0.5, "weight": weight, "explanation": explanation,
+            "format": fmt, "threshold": threshold, "scale": None if zero is None else [zero, one]}
+
+
+def _share(xs: list[float], cond) -> Optional[float]:
+    """Quota di anni in cui vale la condizione."""
+    return sum(1 for x in xs if cond(x)) / len(xs) if xs else None
 
 
 def _all(xs: list[float], cond) -> Optional[bool]:
@@ -205,116 +250,127 @@ def build_checks(co: CompanyData, m: dict, s: Settings) -> list[dict]:
     fin = co.is_financial
     c = []
 
-    # ---- QUALITÀ DEL BUSINESS (Buffett / Munger)
-    roes = _vals(ys, lambda y: _div(y.net_income, y.equity) if (y.equity or 0) > 0 else None)
+    last = ys[-1] if ys else YearData(year=0)
     neg_equity = any((y.equity or 0) <= 0 for y in ys if y.equity is not None)
-    roe_ok = None if (not roes or neg_equity) else (_mean(roes) >= 0.15 and min(roes) >= 0.10)
-    c.append(_check("roe", "qualita", "Buffett", "ROE medio ≥ 15% e mai sotto il 10%", _mean(roes), roe_ok, 2,
-                    "Un rendimento sul capitale proprio alto e costante è il segno di un vantaggio competitivo duraturo (moat)."
-                    + (" Patrimonio netto negativo (spesso per forti riacquisti): ROE non significativo, si usa il ROIC." if neg_equity else ""),
-                    threshold="≥ 15%"))
+
+    # ---- 1. QUALITÀ DEL BUSINESS: redditività del capitale (Buffett / Munger)
+    roes = _vals(ys, lambda y: _div(y.net_income, y.equity) if (y.equity or 0) > 0 else None)
+    use_roe = bool(roes) and not neg_equity
+    if use_roe:
+        c.append(_scored("roe", "business", "Buffett", "ROE medio", _mean(roes), 1.5, 0.08, 0.30,
+                         "Un rendimento sul capitale proprio alto è il segno di un vantaggio competitivo (moat). "
+                         "Attenzione: debito e riacquisti di azioni lo gonfiano, per questo conta anche il ROIC."))
+        c.append(_scored("roe_min", "business", "Buffett", "ROE minimo (costanza)", min(roes), 0.5, 0.0, 0.20,
+                         "Il ROE dell'anno peggiore: un business eccellente resta redditizio anche negli anni difficili."))
     if not fin:
         roics = _vals(ys, _roic)
-        c.append(_check("roic", "qualita", "Buffett/Munger", "ROIC medio ≥ 12%", _mean(roics),
-                        None if not roics else _mean(roics) >= 0.12, 2,
-                        "Rendimento sul capitale investito: misura quanto valore crea ogni euro reinvestito nel business.",
-                        threshold="≥ 12%"))
+        c.append(_scored("roic", "business", "Buffett/Munger", "ROIC medio", _mean(roics) if roics else None,
+                         2 if use_roe else 4, 0.06, 0.25,
+                         "Rendimento sul capitale investito (proprio e di debito): quanto valore crea ogni dollaro nel business."
+                         + ("" if use_roe else " Patrimonio netto negativo (spesso per riacquisti): il ROE non è significativo, "
+                            "il suo peso passa al ROIC.")))
         gms = _vals(ys, lambda y: _div(y.gross_profit, y.revenue))
-        c.append(_check("gross_margin", "qualita", "Buffett", "Margine lordo medio ≥ 40%", _mean(gms),
-                        None if not gms else _mean(gms) >= 0.40, 1,
-                        "Margini lordi elevati indicano potere di prezzo: il cliente paga per il marchio o il prodotto, non solo per il costo.",
-                        threshold="≥ 40%"))
-    oms = _vals(ys, lambda y: _div(y.operating_income, y.revenue))
-    stdev = statistics.pstdev(oms) if len(oms) >= 3 else None
-    c.append(_check("margin_stability", "qualita", "Buffett", "Margine operativo stabile (dev. std ≤ 5 punti)", stdev,
-                    None if stdev is None else stdev <= 0.05, 1,
-                    "Margini prevedibili rendono prevedibili gli utili futuri, condizione necessaria per stimarne il valore.",
-                    threshold="≤ 5 pt"))
+        c.append(_scored("gross_margin", "business", "Buffett", "Margine lordo medio", _mean(gms) if gms else None, 1, 0.20, 0.60,
+                         "Margini lordi elevati indicano potere di prezzo: il cliente paga per il marchio o il prodotto."))
+        capex = _vals(ys, lambda y: _div(y.capex, y.operating_cf) if (y.operating_cf or 0) > 0 and y.capex is not None else None)
+        c.append(_scored("capex_ocf", "business", "Buffett", "Capex / flusso di cassa operativo", _mean(capex) if capex else None,
+                         1, 0.70, 0.15,
+                         "Quota della cassa generata che va reinvestita per mantenere e far crescere il business: "
+                         "meno serve, più resta agli azionisti."))
+        sbc = _vals(ys, lambda y: _div(y.sbc, _fcf(y)) if (_fcf(y) or 0) > 0 and y.sbc is not None else None)
+        c.append(_scored("sbc", "business", "Munger", "Compensi in azioni / free cash flow", _mean(sbc) if sbc else None,
+                         0.5, 0.30, 0.05,
+                         "Munger considerava le stock option un costo nascosto che trasferisce valore dagli azionisti al management."))
+    else:
+        roas = _vals(ys, lambda y: _div(y.net_income, y.total_assets))
+        c.append(_scored("roa", "business", "Buffett", "ROA medio (banche e assicurazioni)", _mean(roas) if roas else None,
+                         2, 0.005, 0.015, "Per le istituzioni finanziarie un ROA di almeno l'1% indica redditività senza leva eccessiva."))
+
+    # ---- 2. CRESCITA E STABILITÀ DEGLI UTILI (Graham / Buffett)
     nis = _vals(ys, lambda y: y.net_income)
-    c.append(_check("earnings_stability", "qualita", "Graham", "Utile netto positivo in tutti gli anni", len([x for x in nis if x > 0]),
-                    _all(nis, lambda x: x > 0), 2,
-                    "Graham richiedeva utili positivi ogni anno: le aziende che vanno in perdita sono difficili da valutare.",
-                    fmt="years", threshold=f"{len(nis)}/{len(nis)} anni"))
+    sh_ni = _share(nis, lambda x: x > 0)
+    c.append(_scored("earnings_stability", "earnings", "Graham", "Anni con utile netto positivo", sh_ni, 2, None, None,
+                     "Graham richiedeva utili positivi ogni anno. Punteggio = quota di anni al quadrato: anche un solo anno "
+                     "in perdita pesa (4 anni su 5 → 0,64).", fmt="share", score=None if sh_ni is None else sh_ni ** 2,
+                     note="quota di anni al quadrato"))
     if not fin:
         fcfs = _vals(ys, _fcf)
-        c.append(_check("fcf_positive", "qualita", "Buffett", "Free cash flow positivo in tutti gli anni", len([x for x in fcfs if x > 0]),
-                        _all(fcfs, lambda x: x > 0), 2,
-                        "Gli utili contabili contano poco se non diventano cassa: Buffett guarda agli 'owner earnings'.",
-                        fmt="years", threshold=f"{len(fcfs)}/{len(fcfs)} anni"))
-        capex_ratio = _mean(_vals(ys, lambda y: _div(y.capex, y.net_income) if (y.net_income or 0) > 0 else None))
-        c.append(_check("capex_light", "qualita", "Buffett", "Capex ≤ 50% dell'utile netto", capex_ratio,
-                        None if capex_ratio is None else capex_ratio <= 0.5, 1,
-                        "Un business che non deve reinvestire gran parte degli utili per restare competitivo può distribuirli o farli crescere.",
-                        threshold="≤ 50%"))
+        sh_fcf = _share(fcfs, lambda x: x > 0)
+        c.append(_scored("fcf_positive", "earnings", "Buffett", "Anni con free cash flow positivo", sh_fcf, 1.5, None, None,
+                         "Gli utili contano poco se non diventano cassa. Punteggio = quota di anni al quadrato.",
+                         fmt="share", score=None if sh_fcf is None else sh_fcf ** 2, note="quota di anni al quadrato"))
+    oms = _vals(ys, lambda y: _div(y.operating_income, y.revenue))
+    stdev = statistics.pstdev(oms) if len(oms) >= 3 else None
+    c.append(_scored("margin_stability", "earnings", "Buffett", "Stabilità del margine operativo (deviazione standard)",
+                     stdev, 1, 0.10, 0.01,
+                     "Margini prevedibili rendono prevedibili gli utili futuri, condizione per stimarne il valore.", fmt="pts"))
     rev_g = m["growth_detail"]["revenue_cagr"]
-    c.append(_check("revenue_growth", "qualita", "Buffett", "Ricavi in crescita", rev_g,
-                    None if rev_g is None else rev_g > 0, 1,
-                    "Un'azienda con moat tende ad aumentare le vendite nel tempo.", threshold="> 0%"))
+    c.append(_scored("revenue_growth", "earnings", "Buffett", "Crescita annua dei ricavi", rev_g, 1, 0.0, 0.12,
+                     "Un'azienda con un vantaggio competitivo tende ad aumentare le vendite nel tempo."))
     eps_g = m["growth_detail"]["eps_cagr"]
-    c.append(_check("eps_growth", "qualita", "Graham/Buffett", "Utile per azione in crescita ≥ 5% annuo", eps_g,
-                    None if eps_g is None else eps_g >= 0.05, 1,
-                    "La crescita dell'utile per azione è ciò che, nel lungo periodo, fa salire il valore dell'azione.",
-                    threshold="≥ 5%"))
+    c.append(_scored("eps_growth", "earnings", "Graham/Buffett", "Crescita annua dell'utile per azione", eps_g, 1.5, 0.0, 0.15,
+                     "La crescita dell'utile per azione è ciò che, nel lungo periodo, fa salire il valore dell'azione."))
     sh = [y.diluted_shares or y.shares for y in ys if (y.diluted_shares or y.shares)]
     sh_change = cagr(sh[0], sh[-1], len(sh) - 1) if len(sh) >= 2 else None
-    c.append(_check("no_dilution", "qualita", "Munger", "Numero di azioni stabile o in calo", sh_change,
-                    None if sh_change is None else sh_change <= 0.005, 1,
-                    "Riacquisti di azioni a prezzi sensati aumentano la quota di ogni azionista; le emissioni la diluiscono.",
-                    threshold="≤ +0,5%/anno"))
-    if not fin:
-        sbc_ratio = _mean(_vals(ys, lambda y: _div(y.sbc, _fcf(y)) if (_fcf(y) or 0) > 0 and y.sbc is not None else None))
-        c.append(_check("sbc", "qualita", "Munger", "Compensi in azioni ≤ 10% del free cash flow", sbc_ratio,
-                        None if sbc_ratio is None else sbc_ratio <= 0.10, 0.5,
-                        "Munger considerava le stock option un costo nascosto che trasferisce valore dagli azionisti al management.",
-                        threshold="≤ 10%"))
+    c.append(_scored("no_dilution", "earnings", "Munger", "Variazione annua del numero di azioni", sh_change, 1, 0.03, -0.03,
+                     "Riacquisti a prezzi sensati aumentano la quota di ogni azionista; le emissioni la diluiscono."))
+    divs = [y.dividends_paid for y in ys]
+    sh_div = _share(divs, lambda d: (d or 0) > 0)
+    c.append(_scored("dividend_record", "earnings", "Graham", "Anni con dividendo pagato", sh_div, 0.5, None, None,
+                     "Graham richiedeva una storia ininterrotta di dividendi (Buffett non lo considera essenziale). "
+                     "Punteggio = quota di anni.", fmt="share", score=sh_div, note="quota di anni"))
 
-    # ---- SOLIDITÀ FINANZIARIA (Graham / Buffett)
-    last = ys[-1] if ys else YearData(year=0)
+    # ---- 3. LIVELLO DI INDEBITAMENTO (Graham / Buffett)
     if not fin:
-        cr = _div(last.current_assets, last.current_liabilities)
-        c.append(_check("current_ratio", "solidita", "Graham", "Current ratio ≥ 1,5", cr, None if cr is None else cr >= 1.5, 1,
-                        "Attività correnti ampiamente superiori alle passività a breve: l'azienda paga i debiti senza affanni. (Graham chiedeva 2.)",
-                        fmt="x", threshold="≥ 1,5"))
-        de = None
-        if last.total_debt is not None and last.equity is not None:
-            de = _div(last.total_debt, last.equity) if last.equity > 0 else float("inf")
-        c.append(_check("debt_equity", "solidita", "Graham/Buffett", "Debito / patrimonio netto ≤ 0,5", None if de == float("inf") else de,
-                        None if de is None else de <= 0.5, 1,
-                        "Poco debito significa poter attraversare le crisi senza dover emettere azioni a prezzi stracciati.",
-                        fmt="x", threshold="≤ 0,5"))
         avg_oe = m["owner_earnings_avg"]
         net_debt = (last.total_debt or 0) - (last.cash or 0)
-        yrs = None
         if net_debt <= 0:
-            yrs = 0.0
+            yrs, sc = 0.0, None
         elif avg_oe and avg_oe > 0:
-            yrs = net_debt / avg_oe
-        c.append(_check("debt_payback", "solidita", "Buffett", "Debito netto ripagabile in ≤ 4 anni di cassa", yrs,
-                        None if (yrs is None and not avg_oe) else (yrs is not None and yrs <= 4), 2,
-                        "Buffett preferisce aziende che potrebbero estinguere i debiti con pochi anni di flussi di cassa.",
-                        fmt="years_num", threshold="≤ 4 anni"))
+            yrs, sc = net_debt / avg_oe, None
+        else:
+            yrs, sc = None, 0.0  # debito netto e flussi negativi: punteggio nullo
+        c.append(_scored("debt_payback", "debt", "Buffett", "Anni di cassa per ripagare il debito netto", yrs, 2, 8, 1,
+                         "Buffett preferisce aziende che potrebbero estinguere i debiti con pochi anni di flussi di cassa.",
+                         fmt="years_num", score=sc))
         ebit = last.ebit if last.ebit is not None else last.operating_income
         cov = None
         if ebit is not None:
             cov = 999.0 if not last.interest_expense else ebit / abs(last.interest_expense)
-        c.append(_check("interest_coverage", "solidita", "Graham", "Copertura interessi (EBIT / interessi) ≥ 8", cov,
-                        None if cov is None else cov >= 8, 1,
-                        "Gli interessi devono essere una frazione piccola del reddito operativo.", fmt="x", threshold="≥ 8x"))
+        c.append(_scored("interest_coverage", "debt", "Graham", "Copertura degli interessi (EBIT / interessi)", cov, 1.5, 3, 15,
+                         "Gli interessi devono essere una frazione piccola del reddito operativo.", fmt="x"))
+        de, sc = None, None
+        if last.total_debt is not None and last.equity is not None:
+            if last.equity > 0:
+                de = last.total_debt / last.equity
+            else:
+                sc = 0.0  # patrimonio netto negativo
+        c.append(_scored("debt_equity", "debt", "Graham/Buffett", "Debito / patrimonio netto", de, 1, 2.0, 0.3,
+                         "Poco debito significa attraversare le crisi senza dover emettere azioni a prezzi stracciati. "
+                         "Con patrimonio netto negativo il punteggio è 0.", fmt="x", score=sc))
     else:
-        roas = _vals(ys, lambda y: _div(y.net_income, y.total_assets))
-        c.append(_check("roa", "solidita", "Buffett", "ROA medio ≥ 1% (banche/assicurazioni)", _mean(roas),
-                        None if not roas else _mean(roas) >= 0.01, 2,
-                        "Per le istituzioni finanziarie un ROA ≥ 1% indica redditività senza leva eccessiva.", threshold="≥ 1%"))
         eq_assets = _div(last.equity, last.total_assets)
-        c.append(_check("capital_ratio", "solidita", "Graham", "Patrimonio / attivo ≥ 6%", eq_assets,
-                        None if eq_assets is None else eq_assets >= 0.06, 1,
-                        "Un cuscinetto di capitale adeguato protegge da perdite sui crediti o sugli investimenti.", threshold="≥ 6%"))
-    divs = [y.dividends_paid for y in ys]
-    div_ok = None if not ys else all((d or 0) > 0 for d in divs)
-    c.append(_check("dividend_record", "solidita", "Graham", "Dividendo pagato in tutti gli anni", sum(1 for d in divs if (d or 0) > 0),
-                    div_ok, 0.5,
-                    "Graham richiedeva una storia ininterrotta di dividendi come prova di solidità (Buffett non lo considera essenziale).",
-                    fmt="years", threshold=f"{len(divs)}/{len(divs)} anni"))
+        c.append(_scored("capital_ratio", "debt", "Graham", "Patrimonio / attivo (banche e assicurazioni)", eq_assets, 1, 0.06, 0.12,
+                         "Un cuscinetto di capitale adeguato protegge da perdite sui crediti o sugli investimenti."))
+
+    # ---- 4. SOLIDITÀ PATRIMONIALE (Graham)
+    assets = last.total_assets if (last.total_assets or 0) > 0 else None
+    if not fin:
+        cr = _div(last.current_assets, last.current_liabilities)
+        c.append(_scored("current_ratio", "balance", "Graham", "Current ratio (attività / passività correnti)", cr, 1, 0.8, 2.0,
+                         "Attività correnti superiori alle passività a breve: l'azienda paga i debiti senza affanni. "
+                         "(Graham chiedeva 2.)", fmt="x"))
+        nwc = None
+        if assets and last.current_assets is not None and last.current_liabilities is not None:
+            nwc = (last.current_assets - last.current_liabilities) / assets
+        c.append(_scored("nwc", "balance", "Graham", "Capitale circolante netto / attivo", nwc, 1, -0.05, 0.20,
+                         "Capitale circolante positivo: le risorse a breve coprono gli impegni a breve con margine."))
+        c.append(_scored("equity_assets", "balance", "Graham", "Patrimonio netto / attivo",
+                         _div(last.equity, assets) if assets else None, 1, 0.10, 0.50,
+                         "Quota dell'attivo finanziata dagli azionisti e non da creditori. Negativo = punteggio 0."))
+    c.append(_scored("intangibles", "balance", "Graham", "Avviamento e intangibili / attivo",
+                     (last.goodwill_intangibles or 0) / assets if assets else None, 1, 0.60, 0.10,
+                     "Avviamento e intangibili nascono spesso da acquisizioni pagate care e non si possono vendere in una crisi."))
 
     # ---- VALUTAZIONE (prezzo vs valore)
     mos = m["margin_of_safety"]
@@ -347,6 +403,21 @@ def build_checks(co: CompanyData, m: dict, s: Settings) -> list[dict]:
     return c
 
 
+def area_scores(checks: list[dict]) -> dict:
+    """Punteggi 0-100: media pesata dei punteggi degli indicatori di ogni area (quelli non calcolabili
+    vengono saltati e il loro peso va agli altri). "qualita" = media delle quattro aree, usata nella
+    classifica delle strategie; "valutazione" = quota pesata dei controlli di prezzo superati."""
+    out = {}
+    for cat in (*AREAS, "valutazione"):
+        items = [ch for ch in checks if ch["category"] == cat and ch.get("score") is not None and ch["weight"] > 0]
+        tot = sum(ch["weight"] for ch in items)
+        out[cat] = round(100 * sum(ch["weight"] * ch["score"] for ch in items) / tot, 1) if tot else None
+    areas = [out[a] for a in AREAS if out[a] is not None]
+    out["qualita"] = round(sum(areas) / len(areas), 1) if areas else None
+    out["totale"] = round(0.65 * (out["qualita"] or 0) + 0.35 * (out["valutazione"] or 0), 1)
+    return out
+
+
 # ----------------------------------------------------------------- analisi completa
 
 QUALITATIVE_QUESTIONS = [
@@ -371,7 +442,7 @@ def analyze(co: CompanyData, s: Optional[Settings] = None) -> dict:
     }
     if len(ys) < 3 or not co.price or not co.shares_outstanding:
         out.update(verdict="DATI INSUFFICIENTI", verdict_reason="Servono almeno 3 anni di bilanci, prezzo e numero di azioni.",
-                   scores={"qualita": None, "solidita": None, "valutazione": None, "totale": None},
+                   scores={**{a: None for a in AREAS}, "qualita": None, "valutazione": None, "totale": None},
                    metrics={}, checks=[], history=_history(ys), notes=[])
         return out
 
@@ -421,15 +492,10 @@ def analyze(co: CompanyData, s: Optional[Settings] = None) -> dict:
     }
     checks = build_checks(co, metrics, s)
 
-    scores = {}
-    for cat in ("qualita", "solidita", "valutazione"):
-        applicable = [ch for ch in checks if ch["category"] == cat and ch["passed"] is not None and ch["weight"] > 0]
-        tot = sum(ch["weight"] for ch in applicable)
-        scores[cat] = round(100 * sum(ch["weight"] for ch in applicable if ch["passed"]) / tot, 1) if tot else None
-    q, st, v = (scores[k] or 0 for k in ("qualita", "solidita", "valutazione"))
-    scores["totale"] = round(0.45 * q + 0.20 * st + 0.35 * v, 1)
-
-    quality_ok = q >= s.min_quality and st >= s.min_strength
+    scores = area_scores(checks)
+    weak = [AREAS[a].lower() for a in AREAS if (scores[a] or 0) < getattr(s, AREA_MIN[a])]
+    quality_ok = not weak
+    strong = (scores["debt"] or 0) >= s.min_debt and (scores["balance"] or 0) >= s.min_balance
     value_ok = mos is not None and er is not None and mos >= s.min_margin_of_safety and er >= s.target_return
     if base_ps is None or base_ps <= 0:
         verdict, reason = "EVITA", "Flussi di cassa per l'azionista negativi o assenti: impossibile stimare un valore intrinseco prudente."
@@ -437,10 +503,12 @@ def analyze(co: CompanyData, s: Optional[Settings] = None) -> dict:
         verdict, reason = "COMPRA", "Azienda di qualità, finanziariamente solida, a un prezzo con margine di sicurezza adeguato."
     elif quality_ok:
         verdict, reason = "OSSERVA", "Ottima azienda ma il prezzo attuale non offre abbastanza margine: attendere un prezzo migliore."
-    elif value_ok and st >= s.min_strength:
+    elif value_ok and strong:
         verdict, reason = "VALUE SPECULATIVO", "Prezzo molto basso ma qualità del business sotto soglia (stile 'cicca di sigaro' di Graham): rischio più alto."
     else:
-        verdict, reason = "EVITA", "Non soddisfa insieme i criteri di qualità, solidità e prezzo."
+        verdict, reason = "EVITA", "Non soddisfa insieme i criteri di qualità e di prezzo."
+    if weak and verdict in ("EVITA", "VALUE SPECULATIVO") and base_ps and base_ps > 0:
+        reason += f" Sotto il minimo: {', '.join(weak)}."
 
     notes = []
     if len(ys) < 7:

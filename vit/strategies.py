@@ -82,7 +82,7 @@ class Strategy:
 
     def resolve(self, overrides: dict | None = None) -> dict:
         p = {x.name: x.default for x in self.params}
-        for k, v in (overrides or {}).items():
+        for k, v in upgrade_params(overrides or {}).items():
             if k not in p:
                 raise ValueError(f"Parametro sconosciuto per {self.id}: {k} (ammessi: {', '.join(p)})")
             p[k] = float(v)
@@ -113,6 +113,16 @@ class Strategy:
         if limits.weighting == "score":
             return score_weights(chosen, limits.max_weight)
         return equal_weights(list(chosen), limits.max_weight)
+
+
+# Parametri eliminati nella revisione del 2026-12: le ipotesi di valutazione sono fisse nel codice e i
+# vecchi minimi di qualità e solidità (punteggi a soglia) sono sostituiti dalle quattro aree di qualità.
+OBSOLETE_PARAMS = {"discount_rate", "max_growth", "terminal_growth", "exit_multiple", "min_quality", "min_strength"}
+
+
+def upgrade_params(params: dict) -> dict:
+    """Toglie i parametri eliminati (strategie salvate prima della revisione): valgono i nuovi predefiniti."""
+    return {k: v for k, v in params.items() if k not in OBSOLETE_PARAMS}
 
 
 def equal_weights(tickers: list[str], max_weight: float) -> dict[str, float]:
@@ -180,22 +190,23 @@ def _rank_tool_verdict(companies: list[CompanyData], p: dict) -> list[tuple[str,
 TOOL_VERDICT = Strategy(
     id="giudizio_tool",
     name="Giudizio del tool (Graham · Buffett · Munger)",
-    description="Compra i titoli con giudizio COMPRA della scheda \"Analizza titolo\": qualità e solidità sopra "
-                "soglia, margine di sicurezza e rendimento atteso adeguati. Classifica per rendimento atteso × qualità.",
+    description="Compra i titoli con giudizio COMPRA della scheda \"Analizza titolo\": le quattro aree di qualità sopra "
+                "il minimo, margine di sicurezza e rendimento atteso adeguati. Classifica per rendimento atteso × qualità.",
     params=[
+        # Qualità dell'azienda: punteggi minimi (0-100) delle quattro aree (vedi vit/analysis.py, AREAS)
+        Param("min_business", "Qualità del business minima", 60, 30, 80, 10, "num",
+              "Redditività: ROE, ROIC, margine lordo, capex su cassa operativa, compensi in azioni."),
+        Param("min_earnings", "Crescita e stabilità degli utili minima", 60, 30, 80, 10, "num",
+              "Utili e free cash flow positivi, margini stabili, crescita di ricavi e utile per azione, azioni in calo."),
+        Param("min_debt", "Livello di indebitamento minimo", 50, 30, 80, 10, "num",
+              "100 = poco debito: anni per ripagarlo, copertura degli interessi, debito su patrimonio."),
+        Param("min_balance", "Solidità patrimoniale minima", 50, 30, 80, 10, "num",
+              "Current ratio, capitale circolante, patrimonio su attivo, peso di avviamento e intangibili."),
+        # Prezzo
+        Param("min_margin_of_safety", "Margine di sicurezza minimo", 0.25, 0.0, 0.40, 0.10, "pct",
+              "Sconto del prezzo sul valore intrinseco stimato (Graham: 33%)."),
         Param("target_return", "Rendimento atteso minimo", 0.15, 0.08, 0.20, 0.02, "pct",
               "Rendimento annuo stimato comprando al prezzo di quel momento."),
-        Param("min_margin_of_safety", "Margine di sicurezza minimo", 0.25, 0.0, 0.40, 0.10, "pct",
-              "Sconto richiesto sul valore intrinseco (Graham: 33%)."),
-        Param("discount_rate", "Tasso di sconto", 0.10, 0.08, 0.12, 0.01, "pct", "Per il valore intrinseco (DCF)."),
-        Param("max_growth", "Crescita massima ipotizzata", 0.15, 0.08, 0.20, 0.04, "pct",
-              "Tetto prudenziale alla crescita storica."),
-        Param("terminal_growth", "Crescita perpetua", 0.03, 0.02, 0.04, 0.01, "pct"),
-        Param("exit_multiple", "Multiplo di uscita", 15, 10, 20, 5, "num",
-              "Multiplo degli owner earnings a cui si ipotizza di rivendere dopo 10 anni."),
-        Param("min_quality", "Punteggio qualità minimo", 65, 50, 80, 5, "num", "Da 0 a 100 (ROE, margini, stabilità…)."),
-        Param("min_strength", "Punteggio solidità minimo", 60, 40, 80, 10, "num",
-              "Da 0 a 100 (debito, liquidità, copertura interessi…)."),
     ],
     rank=_rank_tool_verdict,
 )
