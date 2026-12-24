@@ -140,6 +140,8 @@ CREATE TABLE IF NOT EXISTS ottimizzazioni (
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     finished_at  TIMESTAMPTZ
 );
+-- Ultimo segno di vita di un'ottimizzazione in corso (aggiornato ogni minuto dal server che la esegue)
+ALTER TABLE ottimizzazioni ADD COLUMN IF NOT EXISTS heartbeat TIMESTAMPTZ;
 -- Parametri da ottimizzare e opzioni della ricerca (NULL = parametri tutti fissi)
 ALTER TABLE strategie ADD COLUMN IF NOT EXISTS search JSONB;
 -- Aziende presenti solo per i backtest (es. uscite dall'S&P 500): non compaiono nell'interfaccia
@@ -570,16 +572,19 @@ def update_optimization(oid: int, status: Optional[str] = None, progress: Option
             vals.append(Jsonb(val) if col in ("progress", "result") else val)
     if finished:
         sets.append("finished_at = now()")
-    if sets:
-        with _conn() as c:
-            c.execute(f"UPDATE ottimizzazioni SET {', '.join(sets)} WHERE id = %s", [*vals, oid])
+    sets.append("heartbeat = now()")  # senza altri campi: solo il segno di vita
+    with _conn() as c:
+        c.execute(f"UPDATE ottimizzazioni SET {', '.join(sets)} WHERE id = %s", [*vals, oid])
 
 
 def mark_interrupted_optimizations() -> None:
-    """All'avvio del server: le ottimizzazioni rimaste "in corso" si sono interrotte con il server precedente."""
+    """All'avvio del server: le ottimizzazioni rimaste "in corso" senza segni di vita da 5 minuti si sono
+    interrotte con il server precedente. Quelle con un segno di vita recente appartengono a un altro server
+    ancora attivo sullo stesso database e non vanno toccate."""
     with _conn() as c:
         c.execute("UPDATE ottimizzazioni SET status = 'interrotta', finished_at = now() "
-                  "WHERE status IN ('in attesa', 'preparazione', 'in corso', 'backtest finale')")
+                  "WHERE status IN ('in attesa', 'preparazione', 'in corso', 'backtest finale') "
+                  "AND COALESCE(heartbeat, created_at) < now() - interval '5 minutes'")
 
 
 def get_optimization(oid: int) -> Optional[dict]:

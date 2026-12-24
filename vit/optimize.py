@@ -22,6 +22,7 @@ import os
 import pickle
 import random
 import threading
+import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -421,4 +422,17 @@ def start(job_id: int, spec: Spec, dataset_lock: threading.Lock,
             with _jobs_lock:
                 _running.pop(job_id, None)
 
+    def heartbeat():
+        # segno di vita ogni minuto, anche nelle fasi senza avanzamento (preparazione dei dati, backtest finale)
+        while True:
+            time.sleep(60)
+            with _jobs_lock:
+                if job_id not in _running:
+                    return
+            try:
+                db.update_optimization(job_id)
+            except Exception:  # DB momentaneamente non raggiungibile: si riprova al giro dopo
+                pass
+
     threading.Thread(target=work, name=f"ottimizzazione-{job_id}", daemon=True).start()
+    threading.Thread(target=heartbeat, name=f"ottimizzazione-{job_id}-vita", daemon=True).start()

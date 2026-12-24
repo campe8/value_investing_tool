@@ -57,6 +57,7 @@ function showTab(name) {
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
   document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + name));
   try { localStorage.setItem("vit-tab", name); } catch { /* ignora */ }
+  if (name === "focus") openFocus();
 }
 document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
 
@@ -1864,10 +1865,406 @@ function renderSelDetail(r, row, p) {
   </div>`;
 }
 
+// ---------------------------------------------------------------- focus sui parametri
+// Pagina "Focus": i 6 parametri della strategia e gli indicatori di qualità di una o più aziende a una
+// data, la loro posizione nella distribuzione dell'indice e la loro evoluzione nel tempo.
+// I valori non dipendono dalle soglie: queste si confrontano solo qui, senza ricalcoli.
+const FOCUS_MAX = 4;
+const focus = {
+  meta: null, t1: 5, date: null, tickers: [], slots: {}, hist: {}, dist: null, th: {}, thSource: "default",
+  area: "business", strategies: [], error: null, loading: false,
+};
+const focusRoot = document.getElementById("focus-root");
+
+function focusFmt(fmt, v) {
+  if (v == null) return "–";
+  return fmt === "score" ? fmtNum(v, 1) : fmtPct(v);
+}
+const focusColor = (t) => `var(--c${(focus.slots[t] ?? 0) + 1})`;
+
+function focusSave() {
+  try { localStorage.setItem("vit-focus", JSON.stringify({ tickers: focus.tickers, t1: focus.t1 })); } catch { /* ignora */ }
+}
+
+async function openFocus() {
+  if (focus.meta || focus.loading) return;
+  try {
+    const saved = JSON.parse(localStorage.getItem("vit-focus") || "{}");
+    if (saved.t1) focus.t1 = saved.t1;
+    // le aziende arrivate dall'indirizzo (#focus/KO,AAPL) hanno la precedenza su quelle salvate
+    if (!focus.tickers.length && Array.isArray(saved.tickers)) focus.tickers = saved.tickers.slice(0, FOCUS_MAX);
+  } catch { /* ignora */ }
+  if (!focus.tickers.length) focus.tickers = ["KO"];
+  focus.tickers.forEach((t, i) => { if (focus.slots[t] == null) focus.slots[t] = i; });
+  focus.strategies = await api("/api/strategies").catch(() => []);
+  await focusLoadAll();
+}
+
+async function focusLoadAll() {
+  focus.loading = true;
+  focusRoot.innerHTML = `<div class="card"><p class="loading">Preparazione dei parametri di tutte le aziende dal 2012 con ${focus.t1} anni
+    di bilancio… La prima volta serve circa mezzo minuto (qualche minuto se il pacchetto dati non è mai stato preparato).</p></div>`;
+  try {
+    focus.meta = await api(`/api/focus?t1=${focus.t1}`);
+    if (!focus.th.business) focus.meta.params.forEach((p) => (focus.th[p.key] = p.default));
+    if (!focus.date || !focus.meta.dates.includes(focus.date)) focus.date = focus.meta.dates.at(-1);
+    focus.hist = {};
+    await Promise.all([focusLoadDist(), ...focus.tickers.map((t) => focusLoadCompany(t))]);
+  } catch (e) {
+    focusRoot.innerHTML = `<div class="card"><p class="error">${esc(e.message)}</p></div>`;
+    focus.loading = false; return;
+  }
+  focus.loading = false;
+  renderFocus();
+}
+
+async function focusLoadDist() {
+  focus.dist = await api(`/api/focus/date?date=${focus.date}&t1=${focus.t1}`);
+}
+
+async function focusLoadCompany(t) {
+  try {
+    focus.hist[t] = await api(`/api/focus/company/${encodeURIComponent(t)}?t1=${focus.t1}`);
+  } catch (e) {
+    focus.hist[t] = { ticker: t, error: e.message, history: [] };
+  }
+}
+
+async function focusAdd(text) {
+  const t = resolveTicker(text || "");
+  if (!t || focus.tickers.includes(t)) return;
+  if (focus.tickers.length >= FOCUS_MAX) { focus.error = `Al massimo ${FOCUS_MAX} aziende a confronto.`; renderFocus(); return; }
+  const used = new Set(Object.entries(focus.slots).filter(([k]) => focus.tickers.includes(k)).map(([, v]) => v));
+  focus.slots[t] = [0, 1, 2, 3].find((i) => !used.has(i));  // il colore segue l'azienda
+  focus.tickers.push(t);
+  focus.error = null;
+  focusSave();
+  if (focus.meta) { await focusLoadCompany(t); renderFocus(); }
+}
+
+function focusRemove(t) {
+  focus.tickers = focus.tickers.filter((x) => x !== t);
+  focusSave();
+  renderFocus();
+}
+
+// Percentile dell'azienda tra quelle dell'indice alla data (margine e rendimento: solo con flussi positivi)
+function focusPercentile(j, v) {
+  if (v == null || !focus.dist) return null;
+  const xs = focus.dist.rows.filter((r) => (j < 4 || r.ok) && r.p[j] != null).map((r) => r.p[j]);
+  return xs.length ? Math.round(100 * xs.filter((x) => x <= v).length / xs.length) : null;
+}
+
+function focusPoint(t) {
+  return (focus.hist[t]?.history || []).find((h) => h.d === focus.date) || null;
+}
+
+function focusPasses(pt) {
+  const fails = [];
+  if (!pt.ok) fails.push("flussi per l'azionista non positivi o dati insufficienti");
+  focus.meta.params.forEach((p, j) => { if (pt.p[j] == null || pt.p[j] < focus.th[p.key]) fails.push(p.label.toLowerCase()); });
+  return fails;
+}
+
+function renderFocus() {
+  const m = focus.meta;
+  if (!m) return;
+  const di = m.dates.indexOf(focus.date);
+  const stratOpts = focus.strategies.filter((s) => s.type === "giudizio_tool")
+    .map((s) => `<option value="${s.id}" ${String(focus.thSource) === String(s.id) ? "selected" : ""}>${esc(s.name)}</option>`).join("");
+  const chips = focus.tickers.map((t) => `<span class="fchip"><i style="background:${focusColor(t)}"></i>${esc(t)}
+    <button type="button" data-frm="${esc(t)}" title="Togli">×</button></span>`).join("");
+  focusRoot.innerHTML = `
+  <div class="card focus-controls">
+    <h2>Focus sui parametri</h2>
+    <div class="fc-row">
+      <div class="fc-group"><span class="fc-lbl">Aziende</span>${chips}
+        ${focus.tickers.length < FOCUS_MAX ? `<form id="focus-add" class="fc-add"><input list="companies-list" placeholder="Ticker o nome" autocomplete="off"><button type="submit">Aggiungi</button></form>` : ""}</div>
+      <div class="fc-group"><span class="fc-lbl">Data</span>
+        <button type="button" id="focus-prev" ${di <= 0 ? "disabled" : ""}>◀</button>
+        <select id="focus-date">${m.dates.map((d) => `<option value="${d}" ${d === focus.date ? "selected" : ""}>${quarterLabel(d)}</option>`).reverse().join("")}</select>
+        <button type="button" id="focus-next" ${di >= m.dates.length - 1 ? "disabled" : ""}>▶</button></div>
+      <div class="fc-group"><span class="fc-lbl">Anni di bilancio</span>
+        <select id="focus-t1">${m.t1_options.map((v) => `<option ${v === focus.t1 ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+    </div>
+    <div class="fc-row fc-th">
+      <div class="fc-group"><span class="fc-lbl">Soglie</span>
+        <select id="focus-src"><option value="default">Predefinite del tool</option>${stratOpts}
+          <option value="manual" ${focus.thSource === "manual" ? "selected" : ""}>Personalizzate</option></select></div>
+      ${m.params.map((p) => `<label class="fc-thr">${esc(p.label)} ≥
+        <span class="with-unit"><input type="number" data-th="${p.key}" value="${p.format === "pct" ? +(focus.th[p.key] * 100).toFixed(1) : focus.th[p.key]}"
+          step="${p.format === "pct" ? 1 : 5}"><em>${p.format === "pct" ? "%" : "pt"}</em></span></label>`).join("")}
+    </div>
+    ${focus.error ? `<p class="error">${esc(focus.error)}</p>` : ""}
+  </div>
+  <div id="focus-body"></div>`;
+  renderFocusBody();
+}
+
+function renderFocusBody() {
+  const body = document.getElementById("focus-body");
+  if (!body) return;
+  body.innerHTML = focusTable() + focusDistributions() + focusEvolution();
+}
+
+// --- A. Tabella dei parametri e degli indicatori alla data
+function focusTable() {
+  const m = focus.meta, q = m.quartiles[focus.date] || {};
+  if (!focus.tickers.length) return `<div class="card"><p class="hint">Aggiungi un'azienda per vederne i parametri.</p></div>`;
+  const pts = focus.tickers.map((t) => ({ t, h: focus.hist[t], pt: focusPoint(t) }));
+  const head = `<tr><th>Parametro</th><th class="num">Soglia</th>${pts.map(({ t, h }) =>
+    `<th class="num"><span class="fsw" style="background:${focusColor(t)}"></span>${esc(t)}<br><span class="hint">${esc((h?.name || "").slice(0, 22))}</span></th>`).join("")}
+    <th class="num">Mediana indice</th></tr>`;
+  const missing = (x) => x.h?.error ? `<span class="hint">${esc(x.h.error)}</span>` : `<span class="hint">non nell'indice a questa data</span>`;
+  const rows = m.params.map((p, j) => `<tr><td>${esc(p.label)}</td><td class="num">≥ ${focusFmt(p.format, focus.th[p.key])}</td>
+    ${pts.map((x) => {
+      if (!x.pt) return `<td class="num">${missing(x)}</td>`;
+      const v = x.pt.p[j], pc = focusPercentile(j, v);
+      const na = j >= 4 && !x.pt.ok;
+      return `<td class="num ${v == null ? "" : v >= focus.th[p.key] ? "pos" : "neg"}">${focusFmt(p.format, v)}
+        ${pc != null && !na ? `<small class="pctl" title="migliore del ${pc}% delle aziende dell'indice">p${pc}</small>` : ""}</td>`;
+    }).join("")}
+    <td class="num muted">${focusFmt(p.format, q[p.key]?.[1])}</td></tr>`).join("");
+  const verdict = `<tr class="fverdict"><td>Con queste soglie</td><td></td>${pts.map((x) => {
+    if (!x.pt) return "<td></td>";
+    const f = focusPasses(x.pt);
+    return `<td class="num">${f.length ? `<span class="badge v-EVITA" title="${esc(f.join(", "))}">non compra</span><br><small class="hint">${esc(f.slice(0, 2).join(", "))}${f.length > 2 ? "…" : ""}</small>`
+      : `<span class="badge v-COMPRA">COMPRA</span>`}</td>`;
+  }).join("")}<td></td></tr>`;
+  const inds = Object.entries(m.areas).map(([a, label]) => {
+    const list = m.indicators.map((ind, k) => ({ ind, k })).filter((x) => x.ind.area === a);
+    return `<tr class="farea"><td colspan="${pts.length + 3}">${esc(label)}</td></tr>` + list.map(({ ind, k }) => `<tr>
+      <td>${esc(ind.label)}</td><td class="num"><small class="hint">${esc(ind.threshold || "")}</small></td>
+      ${pts.map((x) => {
+        if (!x.pt) return "<td></td>";
+        const v = x.pt.v[k], sc = x.pt.s[k];
+        return `<td class="num">${v == null && sc == null ? "–" : fmtCheckValue({ value: v, format: ind.format })}
+          ${sc != null ? `<small class="fsc ${sc >= 0.67 ? "ok" : sc >= 0.34 ? "mid" : "ko"}" title="punteggio dell'indicatore">${fmtNum(sc * 100, 0)}</small>` : ""}</td>`;
+      }).join("")}
+      <td class="num muted">${q[ind.id] ? fmtCheckValue({ value: q[ind.id][1], format: ind.format }) : "–"}</td></tr>`).join("");
+  }).join("");
+  return `<div class="card"><h2>Parametri al ${quarterLabel(focus.date)} · ${fmtDateIt(focus.date)}</h2>
+    <div class="table-wrap"><table class="ftable"><thead>${head}</thead><tbody>${rows}${verdict}</tbody></table></div>
+    <details class="finds"><summary>Indicatori delle quattro aree (valore e punteggio 0–100)</summary>
+      <div class="table-wrap"><table class="ftable"><tbody>${inds}</tbody></table></div></details>
+    <p class="hint">Verde: supera la soglia; rosso: no. pNN = percentile nell'indice alla data (p80: meglio dell'80% delle aziende).
+      Margine e rendimento sono confrontati solo tra le aziende con flussi per l'azionista positivi.</p></div>`;
+}
+
+// --- B. Distribuzioni nell'indice alla data, con le aziende scelte
+const FOCUS_DOMAIN = { score: [0, 100, 5], margin: [-1, 1, 0.1], expected: [-0.1, 0.4, 0.025] };
+
+function focusHistogram(p, j) {
+  const [lo, hi, step] = p.format === "score" ? FOCUS_DOMAIN.score : FOCUS_DOMAIN[p.key];
+  const nb = Math.round((hi - lo) / step);
+  const vals = focus.dist.rows.filter((r) => (j < 4 || r.ok) && r.p[j] != null).map((r) => r.p[j]);
+  const bins = new Array(nb).fill(0);
+  vals.forEach((v) => { bins[Math.min(nb - 1, Math.max(0, Math.floor((v - lo) / step)))]++; });
+  const th = focus.th[p.key], pass = vals.filter((v) => v >= th).length;
+  const W = 360, H = 150, L = 8, R = 8, T = 10, B = 56, pw = W - L - R, ph = H - T - B;
+  const x = (v) => L + (Math.min(hi, Math.max(lo, v)) - lo) / (hi - lo) * pw;
+  const maxB = Math.max(1, ...bins), bw = pw / nb;
+  const bars = bins.map((n, i) => {
+    const b0 = lo + i * step, h = n / maxB * ph;
+    const edge = i === 0 && p.format !== "score" ? `≤ ${focusFmt(p.format, b0 + step)}` : i === nb - 1 && p.format !== "score" ? `≥ ${focusFmt(p.format, b0)}` : `${focusFmt(p.format, b0)} – ${focusFmt(p.format, b0 + step)}`;
+    return `<rect class="${b0 + step / 2 >= th ? "hb-pass" : "hb-fail"}" x="${(L + i * bw + 1).toFixed(1)}" y="${(T + ph - h).toFixed(1)}" width="${Math.max(1, bw - 2).toFixed(1)}" height="${h.toFixed(1)}"><title>${edge}: ${n} aziende</title></rect>`;
+  }).join("");
+  const tx = x(th);
+  const ticks = (p.format === "score" ? [0, 25, 50, 75, 100] : p.key === "margin" ? [-1, -0.5, 0, 0.5, 1] : [-0.1, 0, 0.1, 0.2, 0.3, 0.4])
+    .map((v) => `<text class="ax" x="${x(v)}" y="${T + ph + 12}" text-anchor="middle">${p.format === "score" ? v : fmtPct(v, 0)}</text>`).join("");
+  // aziende scelte: punto sotto l'asse e ticker; le etichette vicine scalano di riga
+  const marks = [], placed = [];
+  focus.tickers.forEach((t) => {
+    const pt = focusPoint(t); if (!pt || pt.p[j] == null || (j >= 4 && !pt.ok)) return;
+    const px = x(pt.p[j]); let row = 0;
+    while (placed.some((q) => q.row === row && Math.abs(q.x - px) < 34)) row++;
+    placed.push({ x: px, row });
+    const y = T + ph + 22 + row * 12;
+    marks.push(`<g><line class="mk-line" x1="${px}" x2="${px}" y1="${T}" y2="${y - 4}"/>
+      <circle cx="${px}" cy="${y}" r="4" style="fill:${focusColor(t)}"/><text class="mk-lbl" x="${px + 7}" y="${y + 3.5}">${esc(t)}</text>
+      <title>${esc(t)}: ${focusFmt(p.format, pt.p[j])}</title></g>`);
+  });
+  return `<div class="fdist"><div class="fd-head"><strong>${esc(p.label)}</strong>
+      <span class="hint">superano ${pass} su ${vals.length} (${vals.length ? Math.round(100 * pass / vals.length) : 0}%)</span></div>
+    <svg viewBox="0 0 ${W} ${H}" class="fsvg" role="img" aria-label="Distribuzione di ${esc(p.label)}">
+      ${bars}<line class="th-line" x1="${tx}" x2="${tx}" y1="${T - 4}" y2="${T + ph}"/>
+      <text class="th-lbl" x="${Math.min(W - R - 2, tx + 3)}" y="${T + 4}" text-anchor="${tx > W - 70 ? "end" : "start"}">≥ ${focusFmt(p.format, th)}</text>
+      <line class="ax-line" x1="${L}" x2="${W - R}" y1="${T + ph}" y2="${T + ph}"/>${ticks}${marks.join("")}</svg></div>`;
+}
+
+function focusDistributions() {
+  if (!focus.dist) return "";
+  return `<div class="card"><h2>Distribuzione nell'indice al ${quarterLabel(focus.date)}</h2>
+    <div class="fdist-grid">${focus.meta.params.map((p, j) => focusHistogram(p, j)).join("")}</div>
+    <p class="hint">Barre: numero di aziende dell'S&P 500 per fascia di valore; più scure quelle sopra la soglia.
+      Ai bordi di margine e rendimento sono raccolti i valori estremi. Passa il mouse sulle barre per i conteggi.</p></div>`;
+}
+
+// --- C. Evoluzione nel tempo (piccoli multipli con la fascia centrale dell'indice)
+const focusCharts = [];
+
+function focusLineChart(cfg) {
+  // cfg: { title, sub, fmt (funzione), get(pt) -> valore, qKey, th, clamp: [lo, hi] }
+  const m = focus.meta, dates = m.dates, n = dates.length;
+  const W = 400, H = 170, L = 44, R = 10, T = 10, B = 22, pw = W - L - R, ph = H - T - B;
+  const series = focus.tickers.map((t) => {
+    const byDate = Object.fromEntries((focus.hist[t]?.history || []).map((h) => [h.d, h]));
+    return { t, values: dates.map((d) => (byDate[d] ? cfg.get(byDate[d]) : null)) };
+  });
+  const band = dates.map((d) => m.quartiles[d]?.[cfg.qKey] || null);
+  const all = [...series.flatMap((s) => s.values), ...band.flatMap((b) => (b ? [b[0], b[2]] : [])), cfg.th].filter((v) => v != null);
+  let lo = Math.min(...all), hi = Math.max(...all);
+  if (cfg.clamp) { lo = Math.max(lo, cfg.clamp[0]); hi = Math.min(hi, cfg.clamp[1]); }
+  if (!(hi > lo)) { hi = lo + 1; }
+  const pad = (hi - lo) * 0.06; lo -= pad; hi += pad;
+  const x = (i) => L + (n === 1 ? pw / 2 : i / (n - 1) * pw);
+  const y = (v) => T + ph - (Math.min(hi, Math.max(lo, v)) - lo) / (hi - lo) * ph;
+  const path = (vals) => vals.map((v, i) => (v == null ? null : `${x(i).toFixed(1)},${y(v).toFixed(1)}`))
+    .reduce((acc, p, i, arr) => acc + (p == null ? "" : `${i === 0 || arr[i - 1] == null ? "M" : "L"}${p}`), "");
+  const bandIdx = band.map((b, i) => (b ? i : null)).filter((i) => i != null);
+  const bandPath = bandIdx.length ? `M${bandIdx.map((i) => `${x(i).toFixed(1)},${y(band[i][2]).toFixed(1)}`).join("L")}L${bandIdx.slice().reverse().map((i) => `${x(i).toFixed(1)},${y(band[i][0]).toFixed(1)}`).join("L")}Z` : "";
+  const ticks = [0, 1, 2, 3].map((k) => lo + pad + (hi - lo - 2 * pad) * k / 3).map((v) => (Math.abs(v) < 1e-9 ? 0 : v));
+  const years = dates.map((d, i) => ({ d, i })).filter(({ d }) => d.endsWith("-01-01") && Number(d.slice(0, 4)) % 2 === 0);
+  const fi = dates.indexOf(focus.date);
+  const id = focusCharts.push({ cfg, series, band, x, y, L, pw, n, T, ph }) - 1;
+  return `<div class="fline"><div class="fd-head"><strong>${esc(cfg.title)}</strong>${cfg.sub ? `<span class="hint">${esc(cfg.sub)}</span>` : ""}</div>
+    <div class="fline-wrap"><svg viewBox="0 0 ${W} ${H}" class="fsvg" data-chart="${id}" role="img" aria-label="Evoluzione di ${esc(cfg.title)}">
+      ${ticks.map((v) => `<line class="grid" x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/><text class="ax" x="${L - 4}" y="${y(v) + 3}" text-anchor="end">${cfg.fmt(v, true)}</text>`).join("")}
+      ${years.map(({ d, i }) => `<text class="ax" x="${x(i)}" y="${H - 6}" text-anchor="middle">${d.slice(0, 4)}</text>`).join("")}
+      <path class="band" d="${bandPath}"/><path class="median" d="${path(band.map((b) => (b ? b[1] : null)))}"/>
+      ${cfg.th != null ? `<line class="th-line" x1="${L}" x2="${W - R}" y1="${y(cfg.th)}" y2="${y(cfg.th)}"/>` : ""}
+      ${fi >= 0 ? `<line class="focus-line" x1="${x(fi)}" x2="${x(fi)}" y1="${T}" y2="${T + ph}"/>` : ""}
+      ${series.map((s) => `<path class="sline" style="stroke:${focusColor(s.t)}" d="${path(s.values)}"/>`).join("")}
+      <line class="xhair" x1="0" x2="0" y1="${T}" y2="${T + ph}" visibility="hidden"/>
+      <rect class="hit" x="${L}" y="${T}" width="${pw}" height="${ph}"/>
+    </svg><div class="ftip" hidden></div></div></div>`;
+}
+
+function focusEvolution() {
+  focusCharts.length = 0;
+  const m = focus.meta;
+  const legend = `<div class="flegend">${focus.tickers.map((t) => `<span><i class="lg-line" style="background:${focusColor(t)}"></i>${esc(t)}</span>`).join("")}
+    <span><i class="lg-band"></i>Indice: metà centrale (25–75%) e mediana</span><span><i class="lg-th"></i>Soglia</span>
+    <span><i class="lg-focus"></i>Data scelta</span></div>`;
+  const params = m.params.map((p, j) => focusLineChart({
+    title: p.label, fmt: (v, axis) => (p.format === "score" ? fmtNum(v, axis ? 0 : 1) : fmtPct(v, axis ? 0 : 1)),
+    get: (h) => (j >= 4 && !h.ok ? null : h.p[j]), qKey: p.key, th: focus.th[p.key],
+    clamp: p.key === "margin" ? [-1, 1] : p.key === "expected" ? [-0.2, 0.5] : [0, 100],
+  })).join("");
+  // indicatori dell'area; quelli che nessuna delle aziende scelte ha (es. ROA, solo per le banche) si nascondono
+  const has = (k) => !focus.tickers.length || focus.tickers.some((t) => (focus.hist[t]?.history || []).some((h) => h.v[k] != null));
+  const inds = m.indicators.map((ind, k) => ({ ind, k })).filter((x) => x.ind.area === focus.area && has(x.k)).map(({ ind, k }) => {
+    const sc = ind.scale, span = sc ? Math.abs(sc[1] - sc[0]) : null;
+    return focusLineChart({
+      title: ind.label, sub: ind.threshold, qKey: ind.id, th: null,
+      fmt: (v, axis) => (ind.format === "x" ? `${fmtNum(v, axis ? 0 : 1)}x` : ind.format === "years_num" ? fmtNum(v, 1)
+        : ind.format === "pts" ? fmtNum(v * 100, 1) : fmtPct(v, axis ? 0 : 1)),
+      get: (h) => h.v[k],
+      clamp: ind.format === "share" ? [0, 1] : sc ? [Math.min(...sc) - span * 0.6, Math.max(...sc) + span * 0.6] : null,
+    });
+  }).join("");
+  return `<div class="card"><h2>Evoluzione nel tempo · ${focus.t1} anni di bilancio a ogni data</h2>${legend}
+      <div class="fline-grid">${params}</div>
+      <div class="fc-row farea-pick"><span class="fc-lbl">Indicatori dell'area</span>
+        ${Object.entries(m.areas).map(([a, l]) => `<button type="button" class="${a === focus.area ? "primary" : ""}" data-farea="${a}">${esc(l)}</button>`).join("")}</div>
+      <div class="fline-grid">${inds}</div>
+      <p class="hint">Passa il mouse su un grafico per i valori; clicca per spostare la data del focus a quel trimestre.
+        Gli indicatori fuori scala sono disegnati al bordo del grafico.</p></div>`;
+}
+
+// --- Eventi
+focusRoot.addEventListener("submit", (e) => {
+  if (e.target.id !== "focus-add") return;
+  e.preventDefault();
+  focusAdd(e.target.querySelector("input").value);
+});
+focusRoot.addEventListener("click", (e) => {
+  const rm = e.target.closest("[data-frm]");
+  if (rm) return focusRemove(rm.dataset.frm);
+  const ar = e.target.closest("[data-farea]");
+  if (ar) { focus.area = ar.dataset.farea; return renderFocusBody(); }
+  if (e.target.id === "focus-prev" || e.target.id === "focus-next") {
+    const i = focus.meta.dates.indexOf(focus.date) + (e.target.id === "focus-next" ? 1 : -1);
+    return focusSetDate(focus.meta.dates[i]);
+  }
+  const svg = e.target.closest("svg[data-chart]");
+  if (svg && e.target.classList.contains("hit")) {
+    const i = focusChartIndex(svg, e);
+    if (i != null) focusSetDate(focus.meta.dates[i]);
+  }
+});
+focusRoot.addEventListener("change", async (e) => {
+  if (e.target.id === "focus-date") return focusSetDate(e.target.value);
+  if (e.target.id === "focus-t1") { focus.t1 = Number(e.target.value); focusSave(); return focusLoadAll(); }
+  if (e.target.id === "focus-src") {
+    focus.thSource = e.target.value;
+    const st = focus.strategies.find((s) => String(s.id) === e.target.value);
+    if (e.target.value === "default" || st) {
+      focus.meta.params.forEach((p) => (focus.th[p.key] = st?.params?.[p.setting] ?? p.default));
+      if (st && focus.meta.t1_options.includes(st.t1_years) && st.t1_years !== focus.t1) {
+        focus.t1 = st.t1_years; focusSave(); return focusLoadAll();
+      }
+    }
+    return renderFocus();
+  }
+});
+focusRoot.addEventListener("input", (e) => {
+  const k = e.target.dataset?.th;
+  if (!k || e.target.value === "") return;
+  const p = focus.meta.params.find((x) => x.key === k);
+  focus.th[k] = p.format === "pct" ? Number(e.target.value) / 100 : Number(e.target.value);
+  focus.thSource = "manual";
+  const src = document.getElementById("focus-src");
+  if (src) src.value = "manual";
+  renderFocusBody();
+});
+
+async function focusSetDate(d) {
+  if (!d || d === focus.date) return;
+  focus.date = d;
+  await focusLoadDist();
+  renderFocus();
+}
+
+function focusChartIndex(svg, e) {
+  const c = focusCharts[Number(svg.dataset.chart)];
+  if (!c) return null;
+  const r = svg.getBoundingClientRect(), vb = svg.viewBox.baseVal;
+  const px = (e.clientX - r.left) * vb.width / r.width;
+  const i = Math.round((px - c.L) / c.pw * (c.n - 1));
+  return i >= 0 && i < c.n ? i : null;
+}
+
+focusRoot.addEventListener("mousemove", (e) => {
+  const svg = e.target.closest("svg[data-chart]");
+  focusRoot.querySelectorAll(".ftip").forEach((t) => { if (!svg || t.previousElementSibling !== svg) t.hidden = true; });
+  focusRoot.querySelectorAll(".xhair").forEach((l) => { if (!svg || !svg.contains(l)) l.setAttribute("visibility", "hidden"); });
+  if (!svg) return;
+  const i = focusChartIndex(svg, e), c = focusCharts[Number(svg.dataset.chart)];
+  if (i == null || !c) return;
+  const xh = svg.querySelector(".xhair");
+  xh.setAttribute("x1", c.x(i)); xh.setAttribute("x2", c.x(i)); xh.setAttribute("visibility", "visible");
+  const tip = svg.nextElementSibling, b = c.band[i];
+  tip.innerHTML = `<strong>${quarterLabel(focus.meta.dates[i])}</strong>
+    ${c.series.map((s) => `<div><i style="background:${focusColor(s.t)}"></i>${esc(s.t)} <b>${s.values[i] == null ? "–" : c.cfg.fmt(s.values[i])}</b></div>`).join("")}
+    ${b ? `<div class="muted">Indice: mediana ${c.cfg.fmt(b[1])} (25–75%: ${c.cfg.fmt(b[0])} – ${c.cfg.fmt(b[2])})</div>` : ""}`;
+  tip.hidden = false;
+  const r = svg.getBoundingClientRect();
+  const left = (c.x(i) / svg.viewBox.baseVal.width) * r.width;
+  tip.style.left = `${Math.min(r.width - 190, Math.max(0, left + 10))}px`;
+});
+focusRoot.addEventListener("mouseleave", () => {
+  focusRoot.querySelectorAll(".ftip").forEach((t) => (t.hidden = true));
+  focusRoot.querySelectorAll(".xhair").forEach((l) => l.setAttribute("visibility", "hidden"));
+});
+
 // ---------------------------------------------------------------- init
 loadUniverses();
 // Indirizzi diretti: #bilancio/KO, #prezzi/KO, #analisi/KO
-const HASH_VIEWS = { bilancio: (t) => runStatements(t), prezzi: (t) => runPrices(t), analisi: (t) => runAnalyze(t) };
+const HASH_VIEWS = {
+  bilancio: (t) => runStatements(t), prezzi: (t) => runPrices(t), analisi: (t) => runAnalyze(t),
+  focus: (t) => { t.split(",").forEach((x) => { if (x && !focus.tickers.includes(x.toUpperCase())) focusAdd(x); }); showTab("focus"); },
+};
 function openFromHash() {
   const [view, ticker, extra, more] = decodeURIComponent(location.hash.slice(1)).split("/");
   if (view === "strategie") {

@@ -526,6 +526,66 @@ def strategy_selection_company(sid: int, ticker: str, date_: Optional[str] = Que
         raise HTTPException(422, str(e))
 
 
+# --- Focus sui parametri ------------------------------------------------------------------
+
+FOCUS_T1 = (3, 5, 7, 10)
+
+
+def _focus_table(t1: float):
+    """Tabella dei parametri di tutte le aziende a ogni trimestre dal 2012 (vedi vit/focus.py).
+    La prima volta per un T1 serve circa mezzo minuto (un paio di minuti se va preparato il pacchetto dati)."""
+    from . import backtest, focus
+
+    if t1 not in FOCUS_T1:
+        raise HTTPException(422, f"Anni di bilancio ammessi: {', '.join(map(str, FOCUS_T1))}")
+    cfg = backtest.Config(t1_years=t1)
+
+    def load():
+        with _dataset_lock:
+            return backtest.load_dataset(backtest.HISTORICAL_SP500, cfg)[0]
+
+    return focus.table_for(backtest.dataset_path(backtest.HISTORICAL_SP500, cfg), load)
+
+
+@app.get("/api/focus")
+def focus_overview(t1: float = 5):
+    """Date, parametri, indicatori e quartili dell'indice a ogni data."""
+    from . import focus
+
+    return focus.overview(_focus_table(t1)) | {"t1": t1, "t1_options": FOCUS_T1}
+
+
+@app.get("/api/focus/date")
+def focus_date(date_: Optional[str] = Query(None, alias="date"), t1: float = 5):
+    """I 6 parametri di tutte le aziende dell'indice alla data."""
+    from . import focus
+
+    t = _focus_table(t1)
+    try:
+        d = focus.nearest(t, date.fromisoformat(date_) if date_ else None)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    with db._conn() as c:
+        names = {r["ticker"]: r["name"] for r in c.execute(
+            "SELECT ticker, name FROM companies WHERE ticker = ANY(%s)", (t.tickers[d],)).fetchall()}
+    return focus.at_date(t, d, names)
+
+
+@app.get("/api/focus/company/{ticker}")
+def focus_company(ticker: str, t1: float = 5):
+    """Parametri e indicatori di un'azienda a ogni trimestre in cui era nell'S&P 500."""
+    from . import focus
+
+    ticker = ticker.strip().upper()
+    hist = focus.company(_focus_table(t1), ticker)
+    if not hist:
+        raise HTTPException(404, f"{ticker}: mai presente nell'S&P 500 con dati utilizzabili dal 2012")
+    with db._conn() as c:
+        row = c.execute("SELECT name, sector FROM companies WHERE ticker = %s", (ticker,)).fetchone()
+    return {"ticker": ticker, "name": row["name"] if row else None, "sector": row["sector"] if row else None,
+            "history": hist}
+
+
 def _with_names(result: dict) -> dict:
     """Aggiunge i nomi delle aziende detenute nel backtest (anche quelle uscite dall'indice)."""
     held = sorted({h["ticker"] for q in result.get("quarters", []) for h in q.get("holdings", [])})
