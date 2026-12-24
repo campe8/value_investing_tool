@@ -777,7 +777,10 @@ function openEditor(s) {
     pesi ${lim.weighting === "score" ? "proporzionali" : "uguali"}${s.search ? " · ottimizzata" : ""}` : "";
   ed.innerHTML = `<details class="card editor-box" ${open ? "open" : ""}>
     <summary><span><h2 style="display:inline">${s?.id ? esc(s.name) : "Nuova strategia"}</h2><span class="sum-params">${summary}</span></span>
-      <span>${s?.id ? `<button type="button" class="link-btn danger" id="strat-delete">Elimina</button> ` : ""}<span class="toggle">Impostazioni</span></span></summary>
+      <span>${s?.id ? `<span class="export-links" title="Scarica la strategia completa (regole, parametri, ottimizzazione, ultimo backtest) per altri programmi, AI o chat">Scarica
+          <a class="link-btn" href="/api/strategies/${s.id}/export?format=json" download>JSON</a>
+          <a class="link-btn" href="/api/strategies/${s.id}/export?format=md" download>Markdown</a></span>
+        <button type="button" class="link-btn danger" id="strat-delete">Elimina</button> ` : ""}<span class="toggle">Impostazioni</span></span></summary>
     <form id="strat-form" class="editor-body">
     <div class="form-grid">
       <label class="wide">Nome<input name="name" maxlength="80" required value="${esc(s?.name || "")}" placeholder="es. Qualità e valore, 15 titoli"></label>

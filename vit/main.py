@@ -14,7 +14,7 @@ from datetime import date
 from typing import Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -463,6 +463,29 @@ def strategies_last_backtest(sid: int):
         if o and o["status"] == "completata":
             out["optimization"] = {"id": oid, "spec": o["spec"], "result": o["result"]}
     return _with_names(out)
+
+
+@app.get("/api/strategies/{sid}/export")
+def strategies_export(sid: int, fmt: Literal["json", "md"] = Query("json", alias="format")):
+    """Scarica la strategia in un file autodescrittivo (JSON per altri programmi, Markdown per le chat),
+    con regole, parametri, ottimizzazione e ultimo backtest."""
+    import json
+    import re
+
+    from . import export
+
+    st = _strategy_or_404(sid)
+    run = db.latest_backtest(sid)
+    oid = ((run or {}).get("config") or {}).get("optimization_id")
+    opt = db.get_optimization(oid) if oid else None
+    doc = export.document(st, run, opt if opt and opt["status"] == "completata" else None)
+    slug = re.sub(r"[^a-z0-9]+", "_", (st["name"] or "strategia").lower()).strip("_") or "strategia"
+    if fmt == "md":
+        body, mime = export.to_markdown(doc), "text/markdown; charset=utf-8"
+    else:
+        body, mime = json.dumps(doc, ensure_ascii=False, indent=2, default=str), "application/json; charset=utf-8"
+    return Response(body, media_type=mime,
+                    headers={"Content-Disposition": f'attachment; filename="strategia_{sid}_{slug}.{fmt}"'})
 
 
 def _selection_context(sid: int, when: Optional[str]):

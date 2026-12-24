@@ -210,6 +210,8 @@ table.statement tr:hover td { background: var(--surface-2); }
 .strat-res { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 4px; font-variant-numeric: tabular-nums; }
 .editor-head { display: flex; justify-content: space-between; align-items: center; }
 .link-btn.danger { color: var(--bad); }
+a.link-btn { display: inline-block; text-decoration: none; }
+.export-links { color: var(--muted); font-size: 13px; margin-right: 8px; }
 #strat-form h3 { margin: 20px 0 10px; padding-top: 14px; border-top: 1px solid var(--border); }
 .with-unit { display: flex; align-items: center; gap: 6px; }
 .with-unit em { font-style: normal; color: var(--muted); font-size: 13px; white-space: nowrap; }
