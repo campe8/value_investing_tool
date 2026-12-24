@@ -137,6 +137,8 @@ Quando si crea la strategia, ogni parametro può essere fisso o da ottimizzare: 
 
 La pagina mostra i parametri scelti accanto ai predefiniti del tool, l'esito del test, il confronto addestramento / verifica, le 10 migliori combinazioni con la colonna Test e la sensibilità a ogni parametro. Da ognuna delle 10 si può creare una nuova strategia a parametri fissi.
 
+**Esportazione.** Dall'intestazione di ogni strategia, "Scarica JSON" o "Scarica Markdown" (`GET /api/strategies/{id}/export?format=json|md`, `vit/export.py`) produce un file autodescrittivo, formato `vit-strategia` versione 1, leggibile da altri programmi, AI e chat. Contiene universo, calendario, i 6 parametri con gli intervalli di ottimizzazione, la regola di selezione completa (indicatori con peso ed estremi, letti dal codice dell'analisi), portafoglio, esito dell'ottimizzazione e ultimo backtest con i rendimenti trimestrali.
+
 L'ottimizzazione gira in un thread del server e salva l'avanzamento ogni 10 combinazioni. Ogni 60 secondi scrive anche un segnale di vita (`heartbeat`, `vit/optimize.py:425-438`). All'avvio, un server segna come interrotte solo le ottimizzazioni senza segnale di vita da più di 5 minuti (`mark_interrupted_optimizations`, `vit/db.py:580`), così un secondo server non interrompe un calcolo ancora vivo.
 
 ## Selezione al trimestre e pagina Focus
@@ -176,6 +178,7 @@ La tabella di tutte le aziende a tutte le date si calcola una volta per dataset 
 
 | Data | Commit | Modifica |
 | --- | --- | --- |
+| 24/12/2026 | `227e495` | Esportazione della strategia in JSON e Markdown (regole, parametri, ottimizzazione, ultimo backtest); copia locale della documentazione in docs/ |
 | 24/12/2026 | `0c0f2bf` | Pagina Focus: parametri per azienda, confronto fra aziende ed evoluzione nel tempo; segnale di vita delle ottimizzazioni |
 | 20/12/2026 | `7c7b9d2` | Qualità in quattro aree con punteggio continuo; parametri ridotti a 6 (tolte le ipotesi di valutazione); vista della selezione al trimestre |
 | 13/12/2026 | `6398a56` | Grafica compatta "Terminale", elenco strategie verticale, script esplora.py |
@@ -195,4 +198,4 @@ Si spunta una voce quando la modifica è nel codice e nel registro delle modific
 - [ ] Rivedere estremi e pesi degli indicatori guardando le distribuzioni nella pagina Focus
 - [ ] Rendere i parametri della valutazione (tasso di sconto, crescita) di nuovo regolabili solo se servono, oppure togliere il punteggio di valutazione dal totale
 - [ ] Motori di analisi successivi: livello di crescita (growth) accanto a quello value
-- [ ] Dare la possibilità di scaricare una data strategia in un file codificato in modo da "farla leggere" comprensibilmente ad altri motori, AI, chat, etc
+- [x] Dare la possibilità di scaricare una data strategia in un file codificato in modo da "farla leggere" comprensibilmente ad altri motori, AI, chat, etc
