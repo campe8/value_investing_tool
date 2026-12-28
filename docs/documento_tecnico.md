@@ -180,7 +180,7 @@ La tabella di tutte le aziende a tutte le date si calcola una volta per dataset 
 
 | Data | Commit | Modifica |
 | --- | --- | --- |
-| 28/12/2026 | `COMMIT` | Backend solo sul DB, popolato da un batch notturno unico per tutte le aziende; bilanci in tre tabelle standard (55 campi, regole SEC e Yahoo, versioni per data di pubblicazione), dati grezzi in aree di appoggio; più voci SEC scaricate (141) e correzioni a debito, ricavi delle banche e capex; Focus per aziende fuori dall'S&P 500; esportazione del portafoglio solo come composizione trimestrale (JSON, CSV); etichette "S&P 500" nella pagina Focus |
+| 28/12/2026 | `65aa892` | Backend solo sul DB, popolato da un batch notturno unico per tutte le aziende; bilanci in tre tabelle standard (55 campi, regole SEC e Yahoo, versioni per data di pubblicazione), dati grezzi in aree di appoggio; più voci SEC scaricate (141) e correzioni a debito, ricavi delle banche e capex; Focus per aziende fuori dall'S&P 500; esportazione del portafoglio solo come composizione trimestrale (JSON, CSV); etichette "S&P 500" nella pagina Focus |
 | 24/12/2026 | `227e495` | Esportazione della strategia in JSON e Markdown (regole, parametri, ottimizzazione, ultimo backtest); copia locale della documentazione in docs/ |
 | 24/12/2026 | `0c0f2bf` | Pagina Focus: parametri per azienda, confronto fra aziende ed evoluzione nel tempo; segnale di vita delle ottimizzazioni |
 | 20/12/2026 | `7c7b9d2` | Qualità in quattro aree con punteggio continuo; parametri ridotti a 6 (tolte le ipotesi di valutazione); vista della selezione al trimestre |
