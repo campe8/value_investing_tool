@@ -128,7 +128,7 @@ def test_already_saved_dividend_does_not_retrigger(env):
     assert dp.update_prices("TEST") == "incremental"
 
 
-def test_get_prices_falls_back_to_saved_data(env, monkeypatch):
+def test_provider_down_keeps_saved_data(env, monkeypatch):
     fake, _, _ = env
     dp.update_prices("TEST")
     fake.expire()
@@ -137,4 +137,6 @@ def test_get_prices_falls_back_to_saved_data(env, monkeypatch):
         raise dp.DataError("rete assente")
 
     monkeypatch.setattr(dp, "_download_prices", fail)
-    assert len(dp.get_prices("TEST")) == 30
+    with pytest.raises(dp.DataError):
+        dp.update_prices("TEST")  # il batch segnala l'errore
+    assert len(db.get_prices("TEST")) == 30  # e i dati salvati restano

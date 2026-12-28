@@ -34,3 +34,18 @@ def test_company_history_and_nearest_date():
     assert focus.nearest(t, None) == date(2020, 4, 1)
     rows = focus.at_date(t, date(2020, 1, 1), {"TEST": "Test SpA"})["rows"]
     assert rows[0]["n"] == "Test SpA" and rows[0]["ok"] is True
+
+
+def test_company_outside_index_computed_on_demand(monkeypatch):
+    from vit import history
+
+    t = focus.build(_ds())
+    other = make_company(price=50.0)
+    other.ticker = "OUT"
+    monkeypatch.setattr(history, "load", lambda tk: SimpleNamespace(snapshot=lambda d, t1: other) if tk == "OUT" else None)
+    h = focus.company(t, "OUT", t1=5)
+    assert [x["d"] for x in h] == ["2020-01-01", "2020-04-01"] and all(x["idx"] is False for x in h)
+    assert len(h[0]["p"]) == 6 and len(h[0]["v"]) == len(t.indicators)
+    # EXP era nell'indice solo alla prima data: la seconda è calcolata al momento
+    monkeypatch.setattr(history, "load", lambda tk: SimpleNamespace(snapshot=lambda d, t1: other))
+    assert [x["idx"] for x in focus.company(t, "EXP", t1=5)] == [True, False]

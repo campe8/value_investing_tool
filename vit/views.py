@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import re
+from datetime import timedelta
 
-from . import db, sec_fields, statement_fields
+from . import bilanci, db, sec_fields, sec_standard, statement_fields
 
-SECTIONS = [
-    ("conto_economico", "Conto economico", statement_fields.CONTO_ECONOMICO),
-    ("stato_patrimoniale", "Stato patrimoniale", statement_fields.STATO_PATRIMONIALE),
-    ("cash_flow", "Cash flow", statement_fields.CASH_FLOW),
+SECTIONS = [  # voci Yahoo originali (tabelle di appoggio)
+    ("yahoo_conto_economico", "Conto economico", statement_fields.CONTO_ECONOMICO),
+    ("yahoo_stato_patrimoniale", "Stato patrimoniale", statement_fields.STATO_PATRIMONIALE),
+    ("yahoo_cash_flow", "Cash flow", statement_fields.CASH_FLOW),
 ]
 
 # Voci principali, evidenziate nella tabella
@@ -87,11 +88,38 @@ _SEC_CATALOGUE = {view: [(db.column_name(t), sec_fields.SEC_LABELS.get(t) or lab
                   for view, tags in sec_fields.SEC_SECTIONS.items()}
 
 
-def statements_view(ticker: str, source: str = "yahoo") -> dict:
-    """Bilancio per sezione. `source`: "yahoo" (tutte le voci, ultimi 4-5 anni) o "sec" (storico completo)."""
-    if source == "sec":
+def _standard_view(ticker: str) -> dict:
+    """Bilancio standardizzato (le tabelle usate dai motori): ultima versione di ogni esercizio, con la
+    voce o regola della fonte da cui viene ogni valore."""
+    vs = bilanci.latest(ticker)
+    years = [(v.period_end - timedelta(days=7)).year for v in vs]
+    by_year = dict(zip(years, vs))
+    sections = []
+    for sid, (title, fields) in sec_standard.SECTIONS.items():
+        rows = []
+        for f in fields:
+            values = {str(y): v.values.get(f.key) for y, v in by_year.items()}
+            if all(x is None for x in values.values()):
+                continue
+            rows.append({"key": f.key, "label": f.label, "kind": f.kind, "key_item": f.key_item, "note": f.note,
+                         "values": values,
+                         "sources": {str(y): (f"{bilanci.SOURCE_LABELS.get(v.source, v.source)}: {v.fonti[f.key]}"
+                                              if f.key in v.fonti else None) for y, v in by_year.items()}})
+        sections.append({"id": sid, "title": title, "rows": rows})
+    origin = sorted({bilanci.SOURCE_LABELS.get(v.source, v.source) for v in vs})
+    return {"years": sorted(by_year), "sections": sections, "origin": origin,
+            "currency": vs[-1].currency if vs else None}
+
+
+def statements_view(ticker: str, source: str = "standard") -> dict:
+    """Bilancio per sezione. `source`: "standard" (campi standard), "sec_voci" (voci US-GAAP originali) o
+    "yahoo" (voci Yahoo originali, ultimi 4-5 anni)."""
+    if source == "standard":
+        return _standard_view(ticker)
+    if source == "sec_voci":
         return _build(db.get_sec_statements(ticker), _SEC_CATALOGUE, _SEC_TITLES)
-    return _build(db.get_statements(ticker), _YAHOO_CATALOGUE, {t: title for t, title, _ in SECTIONS})
+    return _build(db.get_yahoo_statements(ticker, with_period_end=False), _YAHOO_CATALOGUE,
+                  {t: title for t, title, _ in SECTIONS})
 
 
 def companies() -> list[dict]:

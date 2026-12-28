@@ -1,6 +1,6 @@
 # Value Investing Tool — Documento tecnico e funzionale
 
-Copia locale del Claude Doc https://claude.ai/artifact/SbFxV8WJhgDkfUDTz2x6uH · aggiornata al 24/12/2026
+Copia locale del Claude Doc https://claude.ai/artifact/SbFxV8WJhgDkfUDTz2x6uH · aggiornata al 28/12/2026
 
 ## Scopo e panoramica
 
@@ -13,23 +13,25 @@ Il tool ha cinque schede:
 | Scheda | Cosa fa |
 | --- | --- |
 | Analizza titolo | Giudizio su un'azienda oggi: punteggi delle quattro aree di qualità, valutazione e verdetto (COMPRA, OSSERVA, VALUE SPECULATIVO, EVITA) |
-| Bilancio | Conto economico, stato patrimoniale e cash flow, storico completo SEC, valori in milioni |
+| Bilancio | Conto economico, stato patrimoniale e cash flow nei campi standard (gli stessi usati dai motori), con la voce d'origine di ogni valore; voci originali SEC e Yahoo consultabili a parte |
 | Storico prezzi | Prezzi giornalieri da Yahoo Finance |
 | Strategie | Creazione delle strategie, ottimizzazione dei parametri, backtest con grafico, Gantt dei titoli, registro trimestrale e selezione al trimestre |
-| Focus | I 6 parametri della strategia per una o più aziende (fino a 4) a una data: confronto con l'indice, distribuzioni ed evoluzione nel tempo |
+| Focus | I 6 parametri della strategia per una o più aziende (fino a 4, anche fuori dall'S&P 500) a una data: confronto con l'S&P 500, distribuzioni ed evoluzione nel tempo |
 
 ## Architettura
 
-I dati delle fonti esterne vengono salvati in PostgreSQL; il motore legge solo dalla base dati, e l'interfaccia parla con il motore attraverso l'API FastAPI.
+**Il backend legge solo dalla base dati.** Nessuna pagina e nessun motore chiama i fornitori di dati: PostgreSQL viene popolato da un unico processo batch, uguale per tutte le aziende (americane e non, SEC e non, dentro o fuori dall'S&P 500), che gira ogni notte alle 3:00.
 
-Dai dati SEC e Yahoo alla pagina, passando per PostgreSQL:
-
-- **Fonti:** SEC EDGAR (bilanci depositati dal 2009) · Yahoo Finance (prezzi giornalieri, bilanci recenti) · Wikipedia (composizione storica S&P 500)
-- **Importazione:** `vit/sec.py` (import EDGAR in fatti_sec) · `vit/data_provider.py` (prezzi incrementali e bilanci) · `vit/sp500.py` (membri dell'indice a ogni data)
-- **Base dati:** PostgreSQL (`vit/db.py`): fatti_sec e viste sec_\*, storico_prezzi, companies, bilanci Yahoo, sp500_componenti / modifiche / usciti, strategie, ottimizzazioni, backtest_runs
-- **Motore della strategia e del backtest:** `history.py` (fotografia a x) · `analysis.py` (punteggi, COMPRA) · `strategies.py` (scelta e pesi) · `backtest.py` (simulazione) · `optimize.py` (ricerca parametri) · `selection.py` (selezione al trimestre) · `focus.py` (pagina Focus)
-- **API:** `vit/main.py`, FastAPI: endpoint /api/..., ottimizzazione in background
+- **Fonti:** SEC EDGAR (bilanci depositati dal 2009) · Yahoo Finance (quotazioni, prezzi giornalieri, bilanci degli ultimi 4–5 anni, cambi) · Wikipedia (composizione storica S&P 500)
+- **Batch:** `vit/batch.py` (`python -m vit.batch`), lanciato dall'attività pianificata di Windows "Value Investing Tool - batch notturno" (`scripts/batch_notturno.cmd`, registro in `logs/`). Usa i moduli di download `vit/sec.py`, `vit/data_provider.py`, `vit/sp500.py`. Aggiorna S&P 500 attuale e aziende uscite, universi predefiniti, SPY e aziende seguite (tabella `aziende_seguite`); scarica solo ciò che è scaduto (quotazioni e prezzi ogni giorno, bilanci ogni settimana) e registra ogni esecuzione in `batch_esecuzioni`.
+- **Aree di appoggio (dati grezzi, solo per il batch):** `fatti_sec` (voci US-GAAP con data di deposito) e `yahoo_conto_economico`, `yahoo_stato_patrimoniale`, `yahoo_cash_flow` (tutte le voci Yahoo).
+- **Bilanci standardizzati:** `conto_economico`, `stato_patrimoniale`, `cash_flow` (`vit/bilanci.py`): 55 campi uguali per tutte le aziende e fonti (elenco in `vit/sec_standard.py`), riempiti con regole per fonte (`vit/sec_standard.py` per la SEC, `vit/yahoo_standard.py` per Yahoo); per ogni azienda vale la prima fonte disponibile (SEC, poi Yahoo). Una riga è un esercizio come era noto a una data di pubblicazione: le riesposizioni diventano nuove versioni, così i backtest vedono solo ciò che era pubblico. Per Yahoo, che non dà la data di pubblicazione, si ipotizza fine esercizio + 90 giorni.
+- **Altre tabelle:** companies, storico_prezzi, fx_rates, sp500_componenti / modifiche / usciti, strategie, ottimizzazioni, backtest_runs.
+- **Motore della strategia e del backtest:** `history.py` (fotografia a x dai bilanci standard e dai prezzi) · `analysis.py` (punteggi, COMPRA) · `strategies.py` (scelta e pesi) · `backtest.py` (simulazione) · `optimize.py` (ricerca parametri) · `selection.py` (selezione al trimestre) · `focus.py` (pagina Focus)
+- **API:** `vit/main.py`, FastAPI: endpoint /api/..., ottimizzazione in background. Se un'azienda non è nel DB la risposta lo segnala e l'interfaccia offre "Aggiungi alle aziende seguite" (`POST /api/seguite`).
 - **Interfaccia:** `frontend/`: Analizza, Bilancio, Storico prezzi, Strategie, Focus
+
+"Analizza titolo" e lo screener usano gli ultimi 5 anni di bilancio, come il T1 predefinito. Se le regole dei campi standard cambiano, `python -m vit.batch --solo-ricalcolo` ricalcola i bilanci standard senza riscaricare.
 
 Il backtest prepara una volta i dati di un periodo e di un T1 (fotografie e rendimenti trimestrali, in `.cache/backtest/`); l'ottimizzazione riusa lo stesso pacchetto per tutte le combinazioni. Il server si avvia con `.venv\Scripts\python -m uvicorn vit.main:app` e risponde su http://127.0.0.1:8000.
 
@@ -137,7 +139,7 @@ Quando si crea la strategia, ogni parametro può essere fisso o da ottimizzare: 
 
 La pagina mostra i parametri scelti accanto ai predefiniti del tool, l'esito del test, il confronto addestramento / verifica, le 10 migliori combinazioni con la colonna Test e la sensibilità a ogni parametro. Da ognuna delle 10 si può creare una nuova strategia a parametri fissi.
 
-**Esportazione.** Dall'intestazione di ogni strategia, "Scarica JSON" o "Scarica Markdown" (`GET /api/strategies/{id}/export?format=json|md`, `vit/export.py`) produce un file autodescrittivo, formato `vit-strategia` versione 1, leggibile da altri programmi, AI e chat. Contiene universo, calendario, i 6 parametri con gli intervalli di ottimizzazione, la regola di selezione completa (indicatori con peso ed estremi, letti dal codice dell'analisi), portafoglio, esito dell'ottimizzazione e ultimo backtest con i rendimenti trimestrali.
+**Esportazione del portafoglio.** Dall'intestazione di ogni strategia con un backtest, "Scarica portafoglio" in JSON o CSV (`GET /api/strategies/{id}/export?format=json|csv`, `vit/export.py`) produce solo la composizione del portafoglio a ogni trimestre: data di ribilanciamento, ticker e peso, più la liquidità. Il JSON è identificato da `formato` = `vit-portafoglio`, versione 1; il CSV ha le colonne data, ticker, peso (la liquidità come ticker `LIQUIDITA`).
 
 L'ottimizzazione gira in un thread del server e salva l'avanzamento ogni 10 combinazioni. Ogni 60 secondi scrive anche un segnale di vita (`heartbeat`, `vit/optimize.py:425-438`). All'avvio, un server segna come interrotte solo le ottimizzazioni senza segnale di vita da più di 5 minuti (`mark_interrupted_optimizations`, `vit/db.py:580`), così un secondo server non interrompe un calcolo ancora vivo.
 
@@ -153,14 +155,14 @@ Due viste spiegano perché un titolo entra o no in una strategia: la selezione a
 
 Un backtest salvato con i vecchi parametri non è confrontabile: la pagina lo segnala e non mostra i suoi titoli scelti.
 
-**Pagina Focus** (scheda Focus, `vit/focus.py`, `GET /api/focus`, `/api/focus/date`, `/api/focus/company/{ticker}`). Mostra i 6 parametri della strategia per un massimo di 4 aziende a una data, con T1 di 3, 5, 7 o 10 anni:
+**Pagina Focus** (scheda Focus, `vit/focus.py`, `GET /api/focus`, `/api/focus/date`, `/api/focus/company/{ticker}`). Mostra i 6 parametri della strategia per un massimo di 4 aziende a una data, con T1 di 3, 5, 7 o 10 anni. Le aziende possono essere anche fuori dall'S&P 500 (purché nel DB): i loro parametri si calcolano al momento e sono confrontati con le aziende dell'indice a quella data ("fuori S&P 500" sotto il nome):
 
 - tabella dei parametri con percentile nell'indice, mediana dell'indice e verdetto rispetto alle soglie; le soglie possono essere le predefinite, quelle di una strategia o scritte a mano;
 - dettaglio dei singoli indicatori per area;
 - distribuzione di ogni parametro in tutto l'indice, con la soglia e le aziende scelte;
 - evoluzione nel tempo di ogni parametro e indicatore, con banda 25–75% e mediana dell'indice; un clic sul grafico sposta la data.
 
-La tabella di tutte le aziende a tutte le date si calcola una volta per dataset (circa 77 secondi) e si salva in `.cache/focus/`; si ricalcola da sola quando cambia `vit/analysis.py`.
+La tabella di tutte le aziende a tutte le date si calcola una volta per dataset (circa 77 secondi) e si salva in `.cache/focus/`; si ricalcola da sola quando cambia `vit/analysis.py` o quando il batch aggiorna i dati delle aziende dell'S&P 500.
 
 ## Elementi fissi e registro
 
@@ -178,6 +180,7 @@ La tabella di tutte le aziende a tutte le date si calcola una volta per dataset 
 
 | Data | Commit | Modifica |
 | --- | --- | --- |
+| 28/12/2026 | `COMMIT` | Backend solo sul DB, popolato da un batch notturno unico per tutte le aziende; bilanci in tre tabelle standard (55 campi, regole SEC e Yahoo, versioni per data di pubblicazione), dati grezzi in aree di appoggio; più voci SEC scaricate (141) e correzioni a debito, ricavi delle banche e capex; Focus per aziende fuori dall'S&P 500; esportazione del portafoglio solo come composizione trimestrale (JSON, CSV); etichette "S&P 500" nella pagina Focus |
 | 24/12/2026 | `227e495` | Esportazione della strategia in JSON e Markdown (regole, parametri, ottimizzazione, ultimo backtest); copia locale della documentazione in docs/ |
 | 24/12/2026 | `0c0f2bf` | Pagina Focus: parametri per azienda, confronto fra aziende ed evoluzione nel tempo; segnale di vita delle ottimizzazioni |
 | 20/12/2026 | `7c7b9d2` | Qualità in quattro aree con punteggio continuo; parametri ridotti a 6 (tolte le ipotesi di valutazione); vista della selezione al trimestre |
@@ -199,3 +202,4 @@ Si spunta una voce quando la modifica è nel codice e nel registro delle modific
 - [ ] Rendere i parametri della valutazione (tasso di sconto, crescita) di nuovo regolabili solo se servono, oppure togliere il punteggio di valutazione dal totale
 - [ ] Motori di analisi successivi: livello di crescita (growth) accanto a quello value
 - [x] Dare la possibilità di scaricare una data strategia in un file codificato in modo da "farla leggere" comprensibilmente ad altri motori, AI, chat, etc
+- [ ] Fare una sezione di pricing: vari modelli che provano a stimare un fair value per azione a prescindere dal prezzo dell'azione

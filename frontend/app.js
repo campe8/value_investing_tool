@@ -47,9 +47,30 @@ async function api(path, body, method) {
     : method ? { method } : {};
   const res = await fetch(path, opts);
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)) : `Errore ${res.status}`);
+  if (!res.ok) {
+    const d = data.detail;
+    const err = new Error(d ? (typeof d === "string" ? d : d.message || JSON.stringify(d)) : `Errore ${res.status}`);
+    if (d && d.missing) { err.missing = true; err.ticker = d.ticker; }  // azienda non nel DB: si può aggiungere
+    throw err;
+  }
   return data;
 }
+
+// Errore con, se l'azienda non è nel DB, il pulsante per aggiungerla all'elenco del batch notturno
+function errorHtml(e, tag = "div") {
+  const add = e.missing && e.ticker
+    ? ` <button type="button" class="link-btn" data-follow="${esc(e.ticker)}">Aggiungi ${esc(e.ticker)} alle aziende seguite</button>` : "";
+  return `<${tag} class="error">${esc(e.message)}${add}</${tag}>`;
+}
+document.addEventListener("click", async (ev) => {
+  const b = ev.target.closest("[data-follow]");
+  if (!b) return;
+  b.disabled = true;
+  try {
+    const r = await api("/api/seguite", { ticker: b.dataset.follow });
+    b.outerHTML = `<span class="hint">${esc(r.message)}</span>`;
+  } catch (e) { b.outerHTML = `<span class="neg">${esc(e.message)}</span>`; }
+});
 const settingsQuery = () => new URLSearchParams(Object.entries(settings).map(([k, v]) => [k, String(v)])).toString();
 
 // ---------------------------------------------------------------- tabs
@@ -71,15 +92,14 @@ async function runAnalyze(ticker) {
   document.getElementById("ticker-input").value = ticker;
   showTab("analyze");
   analyzeOut.innerHTML = `<div class="loading">Analisi di ${esc(ticker)} in corso…</div>`;
-  const refresh = document.getElementById("analyze-refresh").checked;
   try {
-    const r = await api(`/api/analyze/${encodeURIComponent(ticker)}?${settingsQuery()}${refresh ? "&refresh=true" : ""}`);
+    const r = await api(`/api/analyze/${encodeURIComponent(ticker)}?${settingsQuery()}`);
     analyzeOut.innerHTML = renderAnalysis(r);
     bindQuestions(r.ticker);
     bindGoto(analyzeOut, r.ticker);
     setCompany(r.ticker);
   } catch (e) {
-    analyzeOut.innerHTML = `<div class="error">${esc(e.message)}</div>`;
+    analyzeOut.innerHTML = errorHtml(e);
   }
 }
 analyzeForm.addEventListener("submit", (e) => { e.preventDefault(); runAnalyze(document.getElementById("ticker-input").value); });
@@ -260,7 +280,8 @@ function renderScreen(data) {
     </tbody></table></div><p class="hint">Clicca su una riga per l'analisi completa.</p></div>`;
   if (data.errors.length) {
     html += `<div class="card"><h2>Titoli non analizzati (${data.errors.length})</h2><ul>
-      ${data.errors.map((e) => `<li><strong>${esc(e.ticker)}</strong>: <span class="hint">${esc(e.error)}</span></li>`).join("")}</ul></div>`;
+      ${data.errors.map((e) => `<li><strong>${esc(e.ticker)}</strong>: <span class="hint">${esc(e.error)}</span>${e.missing
+        ? ` <button type="button" class="link-btn" data-follow="${esc(e.ticker)}">Aggiungi alle aziende seguite</button>` : ""}</li>`).join("")}</ul></div>`;
   }
   return html;
 }
@@ -296,8 +317,8 @@ function setCompany(ticker) {
 const STATEMENT_TABS = ["conto_economico", "stato_patrimoniale", "cash_flow"];
 let stData = null;
 let stSection = "conto_economico";
-// Fonte preferita: "sec" (storico completo, predefinita se disponibile) o "yahoo" (tutte le voci, ultimi anni)
-let stSource = "sec";
+// Fonte: "standard" (campi standard, predefinita), "sec_voci" o "yahoo" (voci originali dei fornitori)
+let stSource = "standard";
 try { stSource = localStorage.getItem("vit-st-source") || stSource; } catch { /* ignora */ }
 try { stSection = localStorage.getItem("vit-st-section") || stSection; } catch { /* ignora */ }
 let stOnlyKey = false;
@@ -311,11 +332,11 @@ async function runStatements(text) {
   const out = document.getElementById("st-result");
   out.innerHTML = `<div class="loading">Caricamento del bilancio di ${esc(ticker)}…</div>`;
   try {
-    stData = await api(`/api/statements/${encodeURIComponent(ticker)}${stSource === "yahoo" ? "?source=yahoo" : ""}`);
+    stData = await api(`/api/statements/${encodeURIComponent(ticker)}${stSource === "standard" ? "" : `?source=${stSource}`}`);
     renderStatements();
   } catch (e) {
     stData = null;
-    out.innerHTML = `<div class="error">${esc(e.message)}</div>`;
+    out.innerHTML = errorHtml(e);
   }
 }
 document.getElementById("st-form").addEventListener("submit", (e) => {
@@ -340,9 +361,10 @@ function renderStatements() {
   const d = stData;
   const out = document.getElementById("st-result");
   if (!d) return;
-  const sectionKey = (id) => id.replace(/^sec_/, "");  // stessa sotto-scheda per entrambe le fonti
+  const sectionKey = (id) => id.replace(/^(sec|yahoo)_/, "");  // stessa sotto-scheda per tutte le fonti
   const sec = d.sections.find((s) => sectionKey(s.id) === stSection) || d.sections[0];
-  const isSec = d.source === "sec";
+  const isSec = d.source === "sec_voci";
+  const isStd = d.source === "standard";
   const q = stQuery.trim().toLowerCase();
   const rows = sec.rows.filter((r) => (!stOnlyKey || r.key_item) && (!q || r.label.toLowerCase().includes(q)));
   const updated = d.updated ? new Date(d.updated).toLocaleDateString("it-IT") : "–";
@@ -358,8 +380,9 @@ function renderStatements() {
     </div>
     ${d.sources.length > 1 ? `<div class="source-row"><span class="hint">Fonte</span>
       <div class="seg" role="group" aria-label="Fonte dei dati">
-        <button type="button" data-source="sec" class="${isSec ? "on" : ""}">SEC · storico completo</button>
-        <button type="button" data-source="yahoo" class="${isSec ? "" : "on"}">Yahoo Finance · tutte le voci</button>
+        <button type="button" data-source="standard" class="${isStd ? "on" : ""}">Campi standard</button>
+        ${d.sources.includes("sec_voci") ? `<button type="button" data-source="sec_voci" class="${isSec ? "on" : ""}">SEC · voci originali</button>` : ""}
+        ${d.sources.includes("yahoo") ? `<button type="button" data-source="yahoo" class="${d.source === "yahoo" ? "on" : ""}">Yahoo Finance · voci originali</button>` : ""}
       </div></div>` : ""}
     <nav class="subtabs" role="tablist">
       ${d.sections.map((s) => `<button type="button" role="tab" class="subtab${s.id === sec.id ? " active" : ""}" data-section="${s.id}"
@@ -373,11 +396,18 @@ function renderStatements() {
       <thead><tr><th>Voce</th>${d.years.map((y) => `<th class="num">${y}</th>`).join("")}</tr></thead>
       <tbody>${rows.map((r) => {
         const unit = unitFor(r.kind, d.currency);
-        return `<tr class="${r.key_item ? "key" : ""}"><td title="${esc(r.key)}">${esc(r.label)}${unit ? ` <span class="unit">${esc(unit)}</span>` : ""}</td>
-          ${d.years.map((y) => { const v = r.values[y]; return `<td class="num${v != null && v < 0 ? " negv" : ""}">${fmtItem(v, r.kind)}</td>`; }).join("")}</tr>`;
+        return `<tr class="${r.key_item ? "key" : ""}"><td title="${esc(r.note || r.key)}">${esc(r.label)}${unit ? ` <span class="unit">${esc(unit)}</span>` : ""}</td>
+          ${d.years.map((y) => { const v = r.values[y]; const src = r.sources?.[y];
+            return `<td class="num${v != null && v < 0 ? " negv" : ""}"${src ? ` title="${esc(src)}"` : ""}>${fmtItem(v, r.kind)}</td>`; }).join("")}</tr>`;
       }).join("") || `<tr><td colspan="${d.years.length + 1}" class="hint">Nessuna voce corrisponde alla ricerca.</td></tr>`}</tbody>
     </table></div>` : `<p class="hint">Nessun bilancio disponibile per questo titolo.</p>`}
-    <p class="hint">${isSec
+    <p class="hint">${isStd
+      ? `Campi standard, uguali per tutte le aziende, tutti gli anni e tutte le fonti (fonte di questa azienda:
+        ${esc((d.origin || []).join(", ") || "–")}): ogni campo usa la prima voce disponibile tra le alternative (passa il
+        mouse su un valore per vedere quale). Sono i soli dati di bilancio usati da analisi, screener, strategie, backtest
+        e pagina Focus, aggiornati dal batch notturno. Pagamenti (capex, dividendi, riacquisti) positivi; azioni e valori
+        per azione come dichiarati all'epoca, non rettificati per gli split successivi.${conv}`
+      : isSec
       ? `Bilanci annuali depositati alla SEC (formato XBRL, dal 2009 circa; i primi documenti riportano anche gli anni precedenti),
         nell'ultima versione depositata. Voci US-GAAP: un'azienda usa solo alcune delle voci alternative (es. ricavi).
         I pagamenti (capex, dividendi, riacquisti di azioni) sono positivi. Numero di azioni e valori per azione sono quelli
@@ -459,7 +489,7 @@ async function loadPrices() {
     renderPrices();
   } catch (e) {
     pxState.data = null;
-    out.innerHTML = `<div class="error">${esc(e.message)}</div>`;
+    out.innerHTML = errorHtml(e);
   } finally { out.classList.remove("refreshing"); }
 }
 
@@ -777,9 +807,9 @@ function openEditor(s) {
     pesi ${lim.weighting === "score" ? "proporzionali" : "uguali"}${s.search ? " · ottimizzata" : ""}` : "";
   ed.innerHTML = `<details class="card editor-box" ${open ? "open" : ""}>
     <summary><span><h2 style="display:inline">${s?.id ? esc(s.name) : "Nuova strategia"}</h2><span class="sum-params">${summary}</span></span>
-      <span>${s?.id ? `<span class="export-links" title="Scarica la strategia completa (regole, parametri, ottimizzazione, ultimo backtest) per altri programmi, AI o chat">Scarica
+      <span>${s?.id ? `${s.last_run_id ? `<span class="export-links" title="Composizione del portafoglio trimestre per trimestre (titoli e pesi dell'ultimo backtest)">Scarica portafoglio
           <a class="link-btn" href="/api/strategies/${s.id}/export?format=json" download>JSON</a>
-          <a class="link-btn" href="/api/strategies/${s.id}/export?format=md" download>Markdown</a></span>
+          <a class="link-btn" href="/api/strategies/${s.id}/export?format=csv" download>CSV</a></span>` : ""}
         <button type="button" class="link-btn danger" id="strat-delete">Elimina</button> ` : ""}<span class="toggle">Impostazioni</span></span></summary>
     <form id="strat-form" class="editor-body">
     <div class="form-grid">
@@ -1929,7 +1959,7 @@ async function focusLoadCompany(t) {
   try {
     focus.hist[t] = await api(`/api/focus/company/${encodeURIComponent(t)}?t1=${focus.t1}`);
   } catch (e) {
-    focus.hist[t] = { ticker: t, error: e.message, history: [] };
+    focus.hist[t] = { ticker: t, error: e.message, missing: e.missing, history: [] };
   }
 }
 
@@ -2015,17 +2045,19 @@ function focusTable() {
   const m = focus.meta, q = m.quartiles[focus.date] || {};
   if (!focus.tickers.length) return `<div class="card"><p class="hint">Aggiungi un'azienda per vederne i parametri.</p></div>`;
   const pts = focus.tickers.map((t) => ({ t, h: focus.hist[t], pt: focusPoint(t) }));
-  const head = `<tr><th>Parametro</th><th class="num">Soglia</th>${pts.map(({ t, h }) =>
-    `<th class="num"><span class="fsw" style="background:${focusColor(t)}"></span>${esc(t)}<br><span class="hint">${esc((h?.name || "").slice(0, 22))}</span></th>`).join("")}
-    <th class="num">Mediana indice</th></tr>`;
-  const missing = (x) => x.h?.error ? `<span class="hint">${esc(x.h.error)}</span>` : `<span class="hint">non nell'indice a questa data</span>`;
+  const head = `<tr><th>Parametro</th><th class="num">Soglia</th>${pts.map(({ t, h, pt }) =>
+    `<th class="num"><span class="fsw" style="background:${focusColor(t)}"></span>${esc(t)}<br><span class="hint">${esc((h?.name || "").slice(0, 22))}</span>${
+      pt && pt.idx === false ? `<br><span class="hint" title="A questa data l'azienda non era nell'S&amp;P 500: i percentili la confrontano comunque con le aziende dell'indice">fuori S&amp;P 500</span>` : ""}${
+      h?.error ? `<div class="focus-err">${errorHtml({ message: h.error, missing: h.missing, ticker: t }, "span")}</div>` : ""}</th>`).join("")}
+    <th class="num">Mediana S&amp;P 500</th></tr>`;
+  const missing = (x) => x.h?.error ? `<span class="hint">–</span>` : `<span class="hint">dati insufficienti a questa data</span>`;
   const rows = m.params.map((p, j) => `<tr><td>${esc(p.label)}</td><td class="num">≥ ${focusFmt(p.format, focus.th[p.key])}</td>
     ${pts.map((x) => {
       if (!x.pt) return `<td class="num">${missing(x)}</td>`;
       const v = x.pt.p[j], pc = focusPercentile(j, v);
       const na = j >= 4 && !x.pt.ok;
       return `<td class="num ${v == null ? "" : v >= focus.th[p.key] ? "pos" : "neg"}">${focusFmt(p.format, v)}
-        ${pc != null && !na ? `<small class="pctl" title="migliore del ${pc}% delle aziende dell'indice">p${pc}</small>` : ""}</td>`;
+        ${pc != null && !na ? `<small class="pctl" title="migliore del ${pc}% delle aziende dell'S&amp;P 500">p${pc}</small>` : ""}</td>`;
     }).join("")}
     <td class="num muted">${focusFmt(p.format, q[p.key]?.[1])}</td></tr>`).join("");
   const verdict = `<tr class="fverdict"><td>Con queste soglie</td><td></td>${pts.map((x) => {
@@ -2050,7 +2082,7 @@ function focusTable() {
     <div class="table-wrap"><table class="ftable"><thead>${head}</thead><tbody>${rows}${verdict}</tbody></table></div>
     <details class="finds"><summary>Indicatori delle quattro aree (valore e punteggio 0–100)</summary>
       <div class="table-wrap"><table class="ftable"><tbody>${inds}</tbody></table></div></details>
-    <p class="hint">Verde: supera la soglia; rosso: no. pNN = percentile nell'indice alla data (p80: meglio dell'80% delle aziende).
+    <p class="hint">Verde: supera la soglia; rosso: no. pNN = percentile tra le aziende dell'S&amp;P 500 alla data (p80: meglio dell'80% delle aziende).
       Margine e rendimento sono confrontati solo tra le aziende con flussi per l'azionista positivi.</p></div>`;
 }
 
@@ -2097,7 +2129,7 @@ function focusHistogram(p, j) {
 
 function focusDistributions() {
   if (!focus.dist) return "";
-  return `<div class="card"><h2>Distribuzione nell'indice al ${quarterLabel(focus.date)}</h2>
+  return `<div class="card"><h2>Distribuzione nell'S&amp;P 500 al ${quarterLabel(focus.date)}</h2>
     <div class="fdist-grid">${focus.meta.params.map((p, j) => focusHistogram(p, j)).join("")}</div>
     <p class="hint">Barre: numero di aziende dell'S&P 500 per fascia di valore; più scure quelle sopra la soglia.
       Ai bordi di margine e rendimento sono raccolti i valori estremi. Passa il mouse sulle barre per i conteggi.</p></div>`;
@@ -2147,7 +2179,7 @@ function focusEvolution() {
   focusCharts.length = 0;
   const m = focus.meta;
   const legend = `<div class="flegend">${focus.tickers.map((t) => `<span><i class="lg-line" style="background:${focusColor(t)}"></i>${esc(t)}</span>`).join("")}
-    <span><i class="lg-band"></i>Indice: metà centrale (25–75%) e mediana</span><span><i class="lg-th"></i>Soglia</span>
+    <span><i class="lg-band"></i>S&amp;P 500: metà centrale (25–75%) e mediana</span><span><i class="lg-th"></i>Soglia</span>
     <span><i class="lg-focus"></i>Data scelta</span></div>`;
   const params = m.params.map((p, j) => focusLineChart({
     title: p.label, fmt: (v, axis) => (p.format === "score" ? fmtNum(v, axis ? 0 : 1) : fmtPct(v, axis ? 0 : 1)),
@@ -2250,7 +2282,7 @@ focusRoot.addEventListener("mousemove", (e) => {
   const tip = svg.nextElementSibling, b = c.band[i];
   tip.innerHTML = `<strong>${quarterLabel(focus.meta.dates[i])}</strong>
     ${c.series.map((s) => `<div><i style="background:${focusColor(s.t)}"></i>${esc(s.t)} <b>${s.values[i] == null ? "–" : c.cfg.fmt(s.values[i])}</b></div>`).join("")}
-    ${b ? `<div class="muted">Indice: mediana ${c.cfg.fmt(b[1])} (25–75%: ${c.cfg.fmt(b[0])} – ${c.cfg.fmt(b[2])})</div>` : ""}`;
+    ${b ? `<div class="muted">S&amp;P 500: mediana ${c.cfg.fmt(b[1])} (25–75%: ${c.cfg.fmt(b[0])} – ${c.cfg.fmt(b[2])})</div>` : ""}`;
   tip.hidden = false;
   const r = svg.getBoundingClientRect();
   const left = (c.x(i) / svg.viewBox.baseVal.width) * r.width;

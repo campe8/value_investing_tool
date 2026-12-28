@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import re
 import os
 import ssl
 import sys
@@ -104,6 +105,32 @@ def cik_for(ticker: str) -> Optional[int]:
     return _cik_map.get(t) or _cik_map.get(t.replace("-", "."))
 
 
+SEARCH_URL = "https://efts.sec.gov/LATEST/search-index?keysTyped={q}"
+
+
+def cik_by_name(ticker: str, name: str) -> Optional[int]:
+    """Ripiego quando il ticker non è nell'elenco SEC dei titoli attivi (per esempio società uscite dalla
+    borsa o che hanno smesso di depositare): ricerca per nome su EDGAR, accettata solo se l'anagrafica
+    SEC della società riporta proprio quel ticker."""
+    import urllib.parse
+
+    t = ticker.upper()
+    words = [w for w in re.sub(r"[^A-Za-z0-9 ]", " ", name or "").split()
+             if w.lower() not in ("inc", "corp", "corporation", "co", "company", "plc", "ltd", "the", "holdings")]
+    if not words:
+        return None
+    hits = (_get_json(SEARCH_URL.format(q=urllib.parse.quote(" ".join(words[:3])))) or {}).get("hits", {}).get("hits", [])
+    for h in hits[:5]:
+        try:
+            cik = int(h["_id"])
+        except (KeyError, ValueError):
+            continue
+        info = submissions(cik) or {}
+        if t in [x.upper() for x in info.get("tickers") or []]:
+            return cik
+    return None
+
+
 # --- Download e salvataggio --------------------------------------------------
 
 def parse_facts(data: dict) -> list[dict]:
@@ -145,12 +172,12 @@ def update(ticker: str, force: bool = False, cik: Optional[int] = None, data: Op
     ticker = ticker.strip().upper()
     row = db.get_company(ticker)
     if row is None:  # serve l'anagrafica (chiave esterna)
-        data_provider.get_company(ticker)
+        data_provider.refresh_company(ticker)
         row = db.get_company(ticker)
     sec_at = row.get("sec_updated_at")
     if not force and sec_at and datetime.now(timezone.utc) - sec_at < SEC_TTL:
         return "unchanged"
-    cik = cik or row.get("cik") or cik_for(ticker)
+    cik = cik or row.get("cik") or cik_for(ticker) or cik_by_name(ticker, row.get("name"))
     if cik is None:
         return "not_sec"
     data = data or company_facts(cik)

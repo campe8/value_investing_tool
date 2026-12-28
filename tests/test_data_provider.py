@@ -1,4 +1,4 @@
-"""Logica di aggiornamento dei dati: DB finto in memoria e fornitore finto (nessuna rete)."""
+"""Download Yahoo usato dai batch: DB finto in memoria e fornitore finto (nessuna rete)."""
 import copy
 from datetime import datetime, timedelta, timezone
 
@@ -45,17 +45,17 @@ QUOTE = {"name": "Test SpA", "sector": "Industrials", "industry": None, "country
 
 def statements(year, revenue):
     return {
-        "conto_economico": {year: {"total_revenue": revenue, "net_income_common_stockholders": revenue / 10,
+        "yahoo_conto_economico": {year: {"total_revenue": revenue, "net_income_common_stockholders": revenue / 10,
                                    "ebitda": revenue / 5}},
-        "stato_patrimoniale": {year: {"total_assets": revenue * 2, "inventory": 7.0}},
-        "cash_flow": {year: {"operating_cash_flow": 20.0, "capital_expenditure": -5.0}},
+        "yahoo_stato_patrimoniale": {year: {"total_assets": revenue * 2, "inventory": 7.0}},
+        "yahoo_cash_flow": {year: {"operating_cash_flow": 20.0, "capital_expenditure": -5.0}},
     }
 
 
 @pytest.fixture
 def env(monkeypatch):
     fake = FakeDB()
-    for name in ("get_company", "get_statements", "save_company", "get_fx", "save_fx"):
+    for name in ("get_company", "save_company", "get_fx", "save_fx"):
         monkeypatch.setattr(db, name, getattr(fake, name))
     calls = []
     state = {"statements": statements(2023, 100.0), "fail": False, "quote": QUOTE}
@@ -71,89 +71,64 @@ def env(monkeypatch):
     return fake, calls, state
 
 
-def test_analysis_fields_derived_from_full_statements(env):
-    co = dp.get_company("test")
-    y = co.years[0]
-    assert co.ticker == "TEST" and co.price == 10.0
-    assert (y.year, y.revenue, y.net_income, y.total_assets, y.operating_cf) == (2023, 100.0, 10.0, 200.0, 20.0)
-    assert y.capex == 5.0  # uscita di cassa: segno girato
-
-
-def test_first_call_downloads_everything_then_uses_db(env):
+def test_first_run_downloads_everything_then_nothing(env):
     _, calls, _ = env
-    dp.get_company("TEST")
-    dp.get_company("TEST")
-    assert calls == [True]  # seconda chiamata: nessun download
+    assert dp.refresh_company("test") == "bilanci"
+    assert dp.refresh_company("TEST") == "invariato"
+    assert calls == [True]
 
 
 def test_stale_quote_refreshes_only_quote(env):
     fake, calls, _ = env
-    dp.get_company("TEST")
+    dp.refresh_company("TEST")
     fake.age("TEST", "quote_updated_at", 2)
-    dp.get_company("TEST")
+    assert dp.refresh_company("TEST") == "quotazione"
     assert calls == [True, False]
 
 
 def test_stale_fundamentals_refresh_statements(env):
     fake, calls, _ = env
-    dp.get_company("TEST")
-    fake.age("TEST", "fundamentals_updated_at", 31)
-    dp.get_company("TEST")
+    dp.refresh_company("TEST")
+    fake.age("TEST", "fundamentals_updated_at", 8)
+    dp.refresh_company("TEST")
     assert calls == [True, True]
 
 
-def test_force_refresh(env):
-    _, calls, _ = env
-    dp.get_company("TEST")
-    dp.get_company("TEST", use_cache=False)
-    assert calls == [True, True]
-
-
-def test_history_accumulates(env):
-    _, _, state = env
-    dp.get_company("TEST")
+def test_force_and_history_accumulates(env):
+    fake, calls, state = env
+    dp.refresh_company("TEST")
     state["statements"] = statements(2024, 120.0)
-    co = dp.get_company("TEST", use_cache=False)
-    assert [(y.year, y.revenue) for y in co.years] == [(2023, 100.0), (2024, 120.0)]
+    dp.refresh_company("TEST", force=True)
+    assert calls == [True, True]
+    assert sorted(fake.statements["yahoo_conto_economico"]["TEST"]) == [2023, 2024]
 
 
-def test_provider_down_uses_saved_data(env):
+def test_provider_down_raises_and_keeps_data(env):
     fake, _, state = env
-    dp.get_company("TEST")
+    dp.refresh_company("TEST")
     fake.age("TEST", "quote_updated_at", 5)
     state["fail"] = True
-    assert dp.get_company("TEST").price == 10.0
-
-
-def test_provider_down_without_data_raises(env):
-    _, _, state = env
-    state["fail"] = True
     with pytest.raises(dp.DataError):
-        dp.get_company("NEW")
+        dp.refresh_company("TEST")
+    assert fake.companies["TEST"]["price"] == 10.0
 
 
-def test_financials_converted_at_read_time(env):
-    fake, _, state = env
-    state["quote"] = QUOTE | {"financial_currency": "USD"}
-    co = dp.get_company("TEST")
-    assert co.years[0].revenue == 200.0  # 100 USD * 2.0
-    assert fake.statements["conto_economico"]["TEST"][2023]["total_revenue"] == 100.0  # salvato in valuta di bilancio
-
-
-def test_fx_cached(env, monkeypatch):
+def test_fx_refreshed_only_when_stale(env, monkeypatch):
     n = []
     monkeypatch.setattr(dp, "_download_fx", lambda s, d: n.append(1) or 1.1)
-    assert dp.fx_rate("usd", "eur") == 1.1
-    assert dp.fx_rate("USD", "EUR") == 1.1
-    assert len(n) == 1
+    assert dp.refresh_fx({("usd", "eur")}) == 1
+    assert dp.refresh_fx({("USD", "EUR")}) == 0
+    assert db.get_fx("USDEUR")[0] == 1.1 and len(n) == 1
 
 
 def test_parse_statement_keeps_all_items():
     df = pd.DataFrame({pd.Timestamp("2024-12-31"): [1.0, float("nan"), 3.0],
                        pd.Timestamp("2023-12-31"): [4.0, 5.0, None]},
                       index=["TotalRevenue", "EBITDA", "NetPPEPurchaseAndSale"])
-    assert dp._parse_statement(df) == {2024: {"total_revenue": 1.0, "net_ppe_purchase_and_sale": 3.0},
-                                       2023: {"total_revenue": 4.0, "ebitda": 5.0}}
+    out = dp._parse_statement(df)
+    assert out[2024] == {"period_end": pd.Timestamp("2024-12-31").date(), "total_revenue": 1.0,
+                         "net_ppe_purchase_and_sale": 3.0}
+    assert out[2023] == {"period_end": pd.Timestamp("2023-12-31").date(), "total_revenue": 4.0, "ebitda": 5.0}
 
 
 def test_column_names():
@@ -163,7 +138,8 @@ def test_column_names():
     assert all(len(c) <= 63 for cols in db.STATEMENTS.values() for c in cols)
 
 
-def test_analysis_sources_exist_in_catalogue():
-    for table, fields_map in dp.FIELD_SOURCES.items():
-        for cols in fields_map.values():
-            assert set(cols) <= set(db.STATEMENTS[table]), cols
+def test_yahoo_rules_use_existing_columns():
+    from vit import sec_standard, yahoo_standard
+
+    assert yahoo_standard.columns_used() <= set().union(*db.STATEMENTS.values())
+    assert set(yahoo_standard.RULES) <= set(sec_standard.BY_KEY)

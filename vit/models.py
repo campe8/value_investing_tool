@@ -38,6 +38,7 @@ class YearData:
     buybacks: Optional[float] = None  # valore positivo = denaro speso
     sbc: Optional[float] = None
     d_and_a: Optional[float] = None
+    operating_leases: Optional[float] = None  # passività per leasing operativi (dal 2019)
 
 
 @dataclass

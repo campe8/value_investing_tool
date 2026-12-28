@@ -1,45 +1,31 @@
-"""Fotografia di un'azienda a una data passata ("point-in-time"), per i backtest.
+"""Fotografia di un'azienda a una data ("point-in-time"), per backtest, Focus e analisi.
 
-A una data x si usa solo ciò che era noto:
-- bilanci annuali SEC depositati entro x (per ogni voce, l'ultima versione depositata entro x:
-  eventuali correzioni successive non sono visibili);
+Tutto viene dal DB (nessuna chiamata ai fornitori). A una data x si usa solo ciò che era noto:
+- bilanci standardizzati (`vit/bilanci.py`) pubblicati entro x: per ogni esercizio l'ultima versione
+  pubblicata entro x (le correzioni successive non sono visibili);
 - prezzo di chiusura dell'ultimo giorno di borsa entro x;
 - dividendi staccati nei 12 mesi precedenti x.
 
-I prezzi di Yahoo sono rettificati per gli split avvenuti dopo (fino a oggi), mentre i documenti
-SEC riportano il numero di azioni valido quando sono stati depositati: il numero di azioni e i
-valori per azione vengono quindi riportati alla stessa base dei prezzi, usando gli split
-avvenuti dopo il deposito del documento.
+I prezzi sono rettificati per gli split avvenuti dopo (fino a oggi), mentre i bilanci riportano il numero
+di azioni valido alla pubblicazione: numero di azioni e valori per azione vengono riportati alla stessa
+base dei prezzi usando gli split avvenuti dopo la pubblicazione. Se la valuta di bilancio è diversa da
+quella di quotazione, i valori vengono convertiti con il cambio salvato nel DB.
 """
 from __future__ import annotations
 
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from typing import Callable, Optional
+from typing import Optional
 
-from . import db
+from . import bilanci, db
 from .models import CompanyData, YearData
 
-MONEY = "USD"
-SHARES = "shares"
-ANNUAL_DAYS = (350, 380)  # durata di un esercizio (anche 52/53 settimane)
-# Voci di durata usate per riconoscere gli esercizi annuali
-ANCHOR_TAGS = ("NetIncomeLoss", "Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax",
-               "NetCashProvidedByUsedInOperatingActivities", "ProfitLoss", "SalesRevenueNet")
-SHARE_TAGS = {"WeightedAverageNumberOfDilutedSharesOutstanding", "WeightedAverageNumberOfSharesOutstandingBasic",
-              "CommonStockSharesOutstanding", "EntityCommonStockSharesOutstanding"}
+NON_MONETARY = {"azioni_medie_base", "azioni_medie_diluite", "azioni_in_circolazione"}
 
 
-@dataclass
-class _Versions:
-    """Versioni di un valore (stessa voce e periodo) in ordine di deposito."""
-    filed: list[date] = field(default_factory=list)
-    values: list[float] = field(default_factory=list)
-
-    def as_of(self, d: date) -> Optional[tuple[float, date]]:
-        i = bisect_right(self.filed, d)
-        return (self.values[i - 1], self.filed[i - 1]) if i else None
+class DataMissing(Exception):
+    """L'azienda (o una parte dei suoi dati) non è nel DB: arriverà con un batch."""
 
 
 @dataclass
@@ -49,16 +35,18 @@ class TickerHistory:
     sector: Optional[str]
     industry: Optional[str]
     country: Optional[str]
-    # (tag, data di fine) -> versioni; separati durate annuali e valori puntuali
-    annual: dict[tuple[str, date], _Versions]
-    instant: dict[tuple[str, date], _Versions]
-    fy_ends: list[tuple[date, date]]  # (fine esercizio, primo deposito), ordinati per fine
+    currency: str                     # valuta di quotazione
+    # fine esercizio -> versioni [(pubblicazione, campi standard)] in ordine di pubblicazione
+    versions: dict[date, list[tuple[date, dict[str, float]]]]
+    fy_ends: list[tuple[date, date]]  # (fine esercizio, prima pubblicazione), ordinati per fine
     price_dates: list[date]
     closes: list[float]
     adj_closes: list[float]
     dividends: list[tuple[date, float]]
     splits: list[tuple[date, float]]
-    share_ratio: float = 1.0  # conversione azioni SEC -> azioni della quotazione Yahoo (es. BRK-B)
+    fx: float = 1.0           # valuta di bilancio -> valuta di quotazione
+    share_ratio: float = 1.0  # azioni di bilancio -> azioni del titolo quotato (es. BRK-B)
+    sources: set[str] = field(default_factory=set)
 
     # --- prezzi --------------------------------------------------------------
     def price_index(self, d: date) -> Optional[int]:
@@ -81,33 +69,33 @@ class TickerHistory:
         return f
 
     # --- bilanci -------------------------------------------------------------
-    def _getter(self, end: date, as_of: date) -> Callable[[str], Optional[float]]:
-        def g(tag: str) -> Optional[float]:
-            v = (self.annual.get((tag, end)) or self.instant.get((tag, end)))
-            hit = v.as_of(as_of) if v else None
-            if hit is None:
-                return None
-            value, filed = hit
-            if tag in SHARE_TAGS:
-                value *= self.split_factor_after(filed) * self.share_ratio
-            return value
-        return g
+    def version_as_of(self, end: date, as_of: date) -> Optional[tuple[date, dict[str, float]]]:
+        vs = self.versions.get(end) or []
+        i = bisect_right([f for f, _ in vs], as_of)
+        return vs[i - 1] if i else None
 
     def years_as_of(self, as_of: date, window_years: float) -> list[YearData]:
         start = as_of - timedelta(days=round(365.25 * window_years))
-        ends = [e for e, first_filed in self.fy_ends if first_filed <= as_of and e > start]
         years = []
-        for end in ends:
-            y = _year_data(self._getter(end, as_of), end)
+        for end, first in self.fy_ends:
+            if first > as_of or end <= start:
+                continue
+            hit = self.version_as_of(end, as_of)
+            if hit is None:
+                continue
+            filed, values = hit
+            k = self.split_factor_after(filed) * self.share_ratio
+            v = {key: (x * k if key in NON_MONETARY else x * self.fx) for key, x in values.items()}
+            y = _year_data(v, end)
             y.shares = _shares(y)
             if y.revenue is not None or y.net_income is not None:
                 years.append(y)
         return years
 
-    def snapshot(self, as_of: date, window_years: float = 5) -> Optional[CompanyData]:
+    def snapshot(self, as_of: date, window_years: float = 5, max_price_age: int = 10) -> Optional[CompanyData]:
         """CompanyData come appariva a `as_of`, con i bilanci degli ultimi `window_years` anni."""
         i = self.price_index(as_of)
-        if i is None or as_of - self.price_dates[i] > timedelta(days=10):
+        if i is None or as_of - self.price_dates[i] > timedelta(days=max_price_age):
             return None  # non quotata (o non ancora) a quella data
         price = self.closes[i]
         years = self.years_as_of(as_of, window_years)
@@ -117,16 +105,25 @@ class TickerHistory:
         if not shares:
             return None
         # Controllo di coerenza: una capitalizzazione inferiore all'utile annuo o a un decimo del
-        # patrimonio netto indica azioni riferite a un'altra classe o dati XBRL errati.
+        # patrimonio netto indica azioni riferite a un'altra classe o dati errati.
         cap, last = shares * price, years[-1]
         if (last.net_income and cap < abs(last.net_income)) or (last.equity and cap < 0.1 * last.equity):
             return None
         year_ago = as_of - timedelta(days=365)
         dps = sum(v for d, v in self.dividends if year_ago < d <= as_of) or None
-        return CompanyData(ticker=self.ticker, name=self.name, currency=MONEY, price=price,
+        return CompanyData(ticker=self.ticker, name=self.name, currency=self.currency, price=price,
                            shares_outstanding=shares, market_cap=cap,
                            sector=self.sector, industry=self.industry, country=self.country,
                            dividend_per_share=dps, years=years)
+
+    def latest(self, window_years: float = 5) -> CompanyData:
+        """Fotografia all'ultimo prezzo disponibile nel DB (pagina Analizza, screener)."""
+        if not self.price_dates:
+            raise DataMissing(f"{self.ticker}: storico prezzi non presente nel DB")
+        co = self.snapshot(self.price_dates[-1], window_years, max_price_age=0)
+        if co is None:
+            raise DataMissing(f"{self.ticker}: bilanci insufficienti nel DB per l'analisi")
+        return co
 
 
 def _shares(y: YearData) -> Optional[float]:
@@ -139,138 +136,72 @@ def _shares(y: YearData) -> Optional[float]:
 
 # --- Voci dell'analisi ricavate dai dati SEC ---------------------------------
 
-def _first(g, *tags) -> Optional[float]:
-    for t in tags:
-        v = g(t)
-        if v is not None:
-            return v
-    return None
-
-
-def _sum_present(*vals) -> Optional[float]:
-    xs = [v for v in vals if v is not None]
-    return sum(xs) if xs else None
-
-
-def _year_data(g: Callable[[str], Optional[float]], end: date) -> YearData:
-    revenue = _first(g, "Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax",
-                     "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet", "SalesRevenueGoodsNet",
-                     "RevenuesNetOfInterestExpense", "RegulatedAndUnregulatedOperatingRevenue")
-    cost = _first(g, "CostOfRevenue", "CostOfGoodsAndServicesSold", "CostOfGoodsSold")
-    gross = _first(g, "GrossProfit")
-    if gross is None and revenue is not None and cost is not None:
-        gross = revenue - cost
-    operating = _first(g, "OperatingIncomeLoss")
-    interest = _first(g, "InterestExpense", "InterestExpenseNonoperating", "InterestExpenseDebt", "InterestAndDebtExpense")
-    pretax = _first(g, "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
-                    "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments")
-    ebit = pretax + interest if pretax is not None and interest is not None else operating
-
-    equity = _first(g, "StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest")
-    liabilities = _first(g, "Liabilities")
-    if liabilities is None:
-        total = _first(g, "LiabilitiesAndStockholdersEquity")
-        eq_all = _first(g, "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest")
-        if eq_all is None and equity is not None:
-            eq_all = equity + (g("MinorityInterest") or 0)
-        if total is not None and eq_all is not None:
-            liabilities = total - eq_all
-
-    debt = g("DebtLongtermAndShorttermCombinedAmount")
-    if debt is None:
-        noncurrent = _first(g, "LongTermDebtNoncurrent", "LongTermDebtAndCapitalLeaseObligations")
-        short = _sum_present(g("ShortTermBorrowings"), g("CommercialPaper"), g("OtherShortTermBorrowings"))
-        if noncurrent is None and g("LongTermDebt") is not None:  # LongTermDebt include la quota corrente
-            debt = g("LongTermDebt") + (short or 0)
-        else:
-            current = g("DebtCurrent")
-            if current is None:
-                current = _sum_present(_first(g, "LongTermDebtCurrent", "LongTermDebtAndCapitalLeaseObligationsCurrent"),
-                                       short)
-            debt = _sum_present(noncurrent, current)
-
-    cash = g("CashCashEquivalentsAndShortTermInvestments")
-    if cash is None:
-        base = _first(g, "CashAndCashEquivalentsAtCarryingValue", "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
-                      "Cash", "CashAndDueFromBanks")
-        if base is not None:
-            cash = base + (_first(g, "ShortTermInvestments", "MarketableSecuritiesCurrent",
-                                  "AvailableForSaleSecuritiesDebtSecuritiesCurrent") or 0)
-
-    goodwill = g("IntangibleAssetsNetIncludingGoodwill")
-    if goodwill is None:
-        goodwill = _sum_present(g("Goodwill"), _first(g, "IntangibleAssetsNetExcludingGoodwill", "FiniteLivedIntangibleAssetsNet"))
-
-    opcf = _first(g, "NetCashProvidedByUsedInOperatingActivities", "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations")
-    capex = _first(g, "PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets",
-                   "PaymentsForCapitalImprovements")
-    capex = abs(capex) if capex is not None else None
-    absv = lambda v: abs(v) if v is not None else None
-
+def _year_data(v: dict[str, float], end: date) -> YearData:
+    """Voci dell'analisi dai campi standard (`vit/sec_standard.py`)."""
+    pretax, interest = v.get("utile_ante_imposte"), v.get("interessi_passivi")
+    ebit = pretax + interest if pretax is not None and interest is not None else v.get("reddito_operativo")
+    opcf, capex = v.get("flusso_operativo"), v.get("capex")
     return YearData(
         year=(end - timedelta(days=7)).year,
-        revenue=revenue, gross_profit=gross, operating_income=operating, ebit=ebit,
-        net_income=_first(g, "NetIncomeLoss", "NetIncomeLossAvailableToCommonStockholdersBasic", "ProfitLoss"),
-        interest_expense=interest, pretax_income=pretax, tax_provision=g("IncomeTaxExpenseBenefit"),
-        diluted_shares=_first(g, "WeightedAverageNumberOfDilutedSharesOutstanding",
-                              "WeightedAverageNumberOfSharesOutstandingBasic"),
-        total_assets=g("Assets"), current_assets=g("AssetsCurrent"), current_liabilities=g("LiabilitiesCurrent"),
-        total_liabilities=liabilities, total_debt=debt, cash=cash, equity=equity, goodwill_intangibles=goodwill,
-        shares=g("CommonStockSharesOutstanding"),
+        revenue=v.get("ricavi"), gross_profit=v.get("utile_lordo"), operating_income=v.get("reddito_operativo"),
+        ebit=ebit, net_income=v.get("utile_netto"), interest_expense=interest, pretax_income=pretax,
+        tax_provision=v.get("imposte"), diluted_shares=v.get("azioni_medie_diluite"),
+        total_assets=v.get("totale_attivo"), current_assets=v.get("attivo_corrente"),
+        current_liabilities=v.get("passivo_corrente"), total_liabilities=v.get("totale_passivo"),
+        total_debt=v.get("debito_totale"), cash=v.get("cassa_e_investimenti"), equity=v.get("patrimonio_netto"),
+        goodwill_intangibles=v.get("avviamento_e_intangibili"), shares=v.get("azioni_in_circolazione"),
         operating_cf=opcf, capex=capex, fcf=opcf - capex if opcf is not None and capex is not None else None,
-        dividends_paid=absv(_first(g, "PaymentsOfDividends", "PaymentsOfDividendsCommonStock")),
-        buybacks=absv(_first(g, "PaymentsForRepurchaseOfCommonStock", "PaymentsForRepurchaseOfEquity")),
-        sbc=_first(g, "ShareBasedCompensation", "AllocatedShareBasedCompensationExpense"),
-        d_and_a=_first(g, "DepreciationDepletionAndAmortization", "DepreciationAmortizationAndAccretionNet",
-                       "DepreciationAndAmortization", "Depreciation"),
+        dividends_paid=v.get("dividendi_pagati"), buybacks=v.get("riacquisti_azioni"), sbc=v.get("compensi_in_azioni"),
+        d_and_a=v.get("ammortamenti"), operating_leases=v.get("leasing_operativi"),
     )
 
 
 # --- Caricamento dal DB ------------------------------------------------------
 
 def load(ticker: str) -> Optional[TickerHistory]:
-    """Storico completo del titolo (bilanci SEC + prezzi). None se mancano i dati SEC."""
+    """Storico completo del titolo dal DB (bilanci standardizzati + prezzi). None se mancano i bilanci."""
     co = db.get_company(ticker)
     if co is None:
         return None
-    facts = db.get_sec_facts(ticker)
-    if not facts:
+    rows = bilanci.versions(ticker)
+    if not rows:
         return None
-    annual: dict[tuple[str, date], _Versions] = {}
-    instant: dict[tuple[str, date], _Versions] = {}
-    fy_first: dict[date, date] = {}
-    for f in facts:  # ordinati per tag, fine periodo, deposito
-        unit, tag = f["unit"], f["tag"]
-        if unit not in (MONEY, SHARES, f"{MONEY}/{SHARES}"):
-            continue  # valute diverse dal dollaro: non gestite
-        if f["start_date"] is None:
-            target = instant
-        else:
-            days = (f["end_date"] - f["start_date"]).days
-            if not ANNUAL_DAYS[0] <= days <= ANNUAL_DAYS[1]:
-                continue  # trimestri e periodi parziali
-            target = annual
-            if tag in ANCHOR_TAGS:
-                e = f["end_date"]
-                fy_first[e] = min(fy_first.get(e, f["filed"]), f["filed"])
-        v = target.setdefault((tag, f["end_date"]), _Versions())
-        if v.filed and v.filed[-1] == f["filed"]:
-            v.values[-1] = f["value"]  # stesso giorno: vale l'ultimo
-        else:
-            v.filed.append(f["filed"])
-            v.values.append(f["value"])
-
+    versions: dict[date, list[tuple[date, dict[str, float]]]] = {}
+    for r in rows:
+        versions.setdefault(r.period_end, []).append((r.filed, r.values))
     prices = db.get_prices(ticker)
+    quote_cur = co["currency"] or rows[-1].currency
     h = TickerHistory(
         ticker=ticker, name=co["name"] or ticker, sector=co["sector"], industry=co["industry"], country=co["country"],
-        annual=annual, instant=instant, fy_ends=sorted(fy_first.items()),
+        currency=quote_cur, versions=versions, fy_ends=[(e, vs[0][0]) for e, vs in sorted(versions.items())],
         price_dates=[p["date"] for p in prices], closes=[p["close"] for p in prices],
         adj_closes=[p["adj_close"] for p in prices],
         dividends=[(p["date"], p["dividend"]) for p in prices if p["dividend"]],
         splits=[(p["date"], p["split"]) for p in prices if p["split"]],
+        sources={r.source for r in rows},
     )
+    h.fx = _fx(rows[-1].currency, quote_cur)
     h.share_ratio = _share_ratio(h, co)
     return h
+
+
+def _fx(src: str, dst: str) -> float:
+    """Cambio dal DB (aggiornato dai batch). Senza cambio salvato i valori non sono confrontabili."""
+    if not src or not dst or src.upper() == dst.upper():
+        return 1.0
+    saved = db.get_fx(f"{src.upper()}{dst.upper()}")
+    if saved is None:
+        raise DataMissing(f"Cambio {src}/{dst} non presente nel DB")
+    return saved[0]
+
+
+def company(ticker: str, window_years: float = 5) -> CompanyData:
+    """Fotografia attuale dell'azienda, solo dal DB. DataMissing se l'azienda o i suoi dati non ci sono."""
+    t = ticker.strip().upper()
+    h = load(t)
+    if h is None:
+        raise DataMissing(f"{t}: non è nel database")
+    return h.latest(window_years)
 
 
 def _share_ratio(h: TickerHistory, co: dict) -> float:

@@ -33,7 +33,7 @@ automaticamente al primo avvio.
 ```powershell
 python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
-.venv\Scripts\python -m vit.sync --all      # facoltativo: popola il DB in anticipo
+.venv\Scripts\python -m vit.batch          # popola il DB (la prima volta richiede circa un'ora)
 .venv\Scripts\python -m uvicorn vit.main:app --reload
 ```
 
@@ -43,40 +43,48 @@ Indirizzi diretti: `#analisi/KO`, `#bilancio/KO`, `#prezzi/KO`.
 I ticker sono quelli di Yahoo Finance: `KO`, `AAPL`, `ENI.MI` (Milano), `NESN.SW` (Zurigo),
 `ULVR.L` (Londra), `MC.PA` (Parigi), `SAP.DE` (Francoforte).
 
-## Base dati
+## Base dati e batch
 
-I dati scaricati da Yahoo Finance sono salvati in PostgreSQL (`vit/db.py`), così il tool
-non deve interrogare il fornitore a ogni analisi:
+**Il backend legge solo dal DB** (PostgreSQL, `vit/db.py`): nessuna pagina e nessun motore chiama i
+fornitori di dati. Il DB viene popolato da un unico **processo batch** (`vit/batch.py`), uguale per tutte le
+aziende (americane e non, dentro o fuori dall'S&P 500), che gira ogni notte alle 3:00 come attività
+pianificata di Windows ("Value Investing Tool - batch notturno", script `scripts/batch_notturno.cmd`,
+registro in `logs/`). Se il PC è spento a quell'ora, parte alla riaccensione.
 
-| Dato | Si riscarica dopo |
-|---|---|
-| Prezzo, capitalizzazione, dividendo | 1 giorno |
-| Bilanci annuali | 30 giorni |
-| Storico prezzi (solo i giorni nuovi) | 1 giorno |
-| Tassi di cambio | 6 ore |
+| Dato | Fonte | Il batch lo riscarica dopo |
+|---|---|---|
+| Prezzo, capitalizzazione, dividendo | Yahoo Finance | 1 giorno |
+| Bilanci Yahoo (tabelle di appoggio) | Yahoo Finance | 7 giorni |
+| Bilanci SEC (tabella di appoggio `fatti_sec`) | SEC EDGAR | 7 giorni |
+| Storico prezzi (solo i giorni nuovi) | Yahoo Finance | 1 giorno |
+| Tassi di cambio | Yahoo Finance | 20 ore |
+| Composizione dell'S&P 500 | Wikipedia | a ogni esecuzione |
 
-- I bilanci sono divisi in tre tabelle (`conto_economico`, `stato_patrimoniale`, `cash_flow`) e
-  contengono **tutte le voci di Yahoo Finance** (103 + 149 + 123, elenco in `vit/statement_fields.py`),
-  con i nomi Yahoo in snake_case (`TotalRevenue` → `total_revenue`) e i segni originali
-  (le uscite di cassa sono negative). Se Yahoo introduce voci nuove, le colonne vengono aggiunte da sole.
-- I bilanci restano nella valuta originale e vengono convertiti alla lettura con il cambio aggiornato.
-- Gli anni già salvati non vengono cancellati: nel tempo lo storico supera i 4–5 anni forniti da Yahoo.
-- Se Yahoo non risponde si usano gli ultimi dati salvati.
-- **Storico prezzi** (`storico_prezzi`): tutta la storia giornaliera disponibile su Yahoo (es. KO dal 1962)
-  con apertura, massimo, minimo, chiusura (rettificata per gli split), chiusura rettificata anche per i
-  dividendi, volume, dividendi staccati e split. Si scaricano solo i giorni nuovi; se Yahoo ricalcola la
-  serie (nuovo dividendo o split) lo storico del titolo viene riscaricato per intero.
-  API: `GET /api/prices/{ticker}?start=2020-01-01&interval=1d|1wk|1mo|1y`.
-- L'opzione "aggiorna" dell'interfaccia (`refresh=true`) forza il riscaricamento completo.
+**Bilanci standardizzati.** Tutto il backend legge i bilanci da tre tabelle, `conto_economico`,
+`stato_patrimoniale`, `cash_flow` (`vit/bilanci.py`), con gli stessi campi per tutte le aziende e tutte
+le fonti (ricavi, debito totale, capex... elenco in `vit/sec_standard.py`). Ogni fonte ha le sue regole per
+riempire i campi standard (`vit/sec_standard.py` per la SEC, `vit/yahoo_standard.py` per Yahoo); per ogni
+azienda vale la prima fonte disponibile (SEC, poi Yahoo). Ogni riga è un esercizio come era noto a una data
+di pubblicazione: le correzioni successive diventano nuove versioni, così i backtest non vedono il futuro.
+
+**Aree di appoggio.** I dati grezzi dei fornitori restano nel DB e sono usati solo dai batch: `fatti_sec`
+(voci US-GAAP con data di deposito) e `yahoo_conto_economico`, `yahoo_stato_patrimoniale`, `yahoo_cash_flow`
+(tutte le voci Yahoo, nomi in snake_case, segni originali). Se cambiano le regole dei campi standard, i bilanci
+si ricalcolano senza riscaricare nulla.
+
+**Aziende seguite.** Il batch aggiorna l'S&P 500 attuale (e le aziende uscite dall'indice), gli universi
+predefiniti, l'indice di riferimento dei backtest (SPY) e le aziende aggiunte dall'utente (tabella
+`aziende_seguite`). Se una pagina chiede un'azienda che non è nel DB, propone il pulsante "Aggiungi alle
+aziende seguite": i dati arrivano con il batch successivo.
 
 ```powershell
-.venv\Scripts\python -m vit.sync --status             # riepilogo
-.venv\Scripts\python -m vit.sync ftse_mib KO AAPL     # universi e/o ticker
-.venv\Scripts\python -m vit.sync --all --force        # riscarica tutto
-.venv\Scripts\python -m vit.sync sp500 --prices-only   # solo storico prezzi (oppure --no-prices)
+.venv\Scripts\python -m vit.batch                     # tutto ciò che è scaduto
+.venv\Scripts\python -m vit.batch --ticker KO ENI.MI  # solo queste aziende (aggiunte alle seguite)
+.venv\Scripts\python -m vit.batch --forza             # riscarica anche ciò che non è scaduto
+.venv\Scripts\python -m vit.batch --solo-ricalcolo    # ricalcola i bilanci standard senza scaricare
 ```
 
-Lo stesso riepilogo è disponibile su `GET /api/db/status`.
+Riepilogo del DB e ultima esecuzione del batch: `GET /api/db/status`.
 
 ## Backtest delle strategie
 
@@ -144,15 +152,17 @@ I test di integrazione su PostgreSQL partono solo se è impostata `TEST_DATABASE
 
 | File | Ruolo |
 |---|---|
-| `vit/data_provider.py` | Scarica e normalizza i bilanci (yfinance), decide cosa riscaricare, conversioni di valuta |
+| `vit/batch.py` | Processo batch: unico punto che scarica dai fornitori e popola il DB |
+| `vit/data_provider.py` | Fonte Yahoo Finance (solo per il batch): quotazioni, bilanci, prezzi, cambi |
+| `vit/bilanci.py` | Bilanci standardizzati: costruzione dalle aree di appoggio (batch) e lettura |
+| `vit/sec_standard.py`, `vit/yahoo_standard.py` | Campi standard e regole per ogni fonte |
 | `vit/db.py` | Base dati PostgreSQL: schema, lettura e salvataggio |
 | `vit/statement_fields.py` | Catalogo delle voci di bilancio di Yahoo Finance |
-| `vit/sync.py` | Comando per popolare/aggiornare il DB |
 | `vit/analysis.py` | Metriche, checklist Graham/Buffett/Munger, DCF, rendimento atteso, punteggi, giudizio |
 | `vit/portfolio.py` | Ordinamento dei titoli per rendimento atteso × qualità |
 | `vit/universes.py` | Liste di titoli predefinite |
-| `vit/sec.py` | Bilanci storici dalla SEC (EDGAR) con data di deposito |
-| `vit/history.py` | Azienda come appariva a una data passata (point-in-time) |
+| `vit/sec.py` | Fonte SEC EDGAR (solo per il batch): bilanci con data di deposito |
+| `vit/history.py` | Azienda come appariva a una data (point-in-time), dai bilanci standard e dai prezzi del DB |
 | `vit/strategies.py` | Strategie di scelta dei titoli, parametrizzate |
 | `vit/backtest.py` | Backtest con ribilanciamento trimestrale e finestre di test |
 | `vit/optimize.py` | Ottimizzazione dei parametri (addestramento / verifica) |
@@ -166,7 +176,8 @@ riutilizzate dalla futura app mobile.
 ## Limiti noti
 
 - Yahoo Finance gratuito fornisce circa 4–5 anni di bilanci; Graham e Buffett ne guardavano 10+.
-  Il fornitore di dati è isolato in `data_provider.py` per poter passare a una fonte più completa.
+  Per le società USA si usa lo storico SEC (dal 2009); per le altre, finché non si aggiunge un fornitore
+  più completo, solo Yahoo. Un nuovo fornitore = un nuovo download nel batch e le sue regole verso i campi standard.
 - Il modello non può valutare management, vantaggio competitivo e cerchio di competenza:
   per questo ogni analisi include le domande qualitative da porsi.
 - Un rendimento del 20% annuo è un risultato eccezionale, raggiunto da pochissimi investitori:

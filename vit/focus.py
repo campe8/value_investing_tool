@@ -177,17 +177,53 @@ def at_date(t: Table, d: date, names: dict[str, str]) -> dict:
         for i, (tk, sec) in enumerate(zip(t.tickers[d], t.sectors[d]))]}
 
 
-def company(t: Table, ticker: str) -> list[dict]:
-    """Storia di un'azienda: parametri e indicatori (valore e punteggio) a ogni data in cui era nell'indice."""
-    out = []
+def _point(d: date, ok, p, v, s, in_index: bool) -> dict:
+    return {"d": d.isoformat(), "ok": bool(ok), "p": [_js(x) for x in p], "v": [_js(x) for x in v],
+            "s": [_js(x) for x in s], "idx": in_index}
+
+
+_extra: dict[tuple, dict[date, tuple]] = {}  # aziende fuori indice già calcolate (tabella, ticker, T1, date dei dati)
+
+
+def _outside(t: Table, ticker: str, t1: float, dates: list[date]) -> dict[date, tuple]:
+    """Parametri di un'azienda alle date in cui non era nell'indice, calcolati al momento dai suoi bilanci
+    standard nel DB (la stessa fotografia "point-in-time" usata per le aziende dell'indice)."""
+    from . import db, history
+
+    co = db.get_company(ticker) or {}
+    key = (id(t), ticker, t1, co.get("standard_updated_at"), co.get("prices_updated_at"))  # nuovo batch = ricalcolo
+    if key not in _extra:
+        h = history.load(ticker)
+        ids = {ind["id"]: j for j, ind in enumerate(t.indicators)}
+        out: dict[date, tuple] = {}
+        if h is not None:
+            s = Settings()
+            for d in t.dates:
+                try:
+                    co = h.snapshot(d, t1)
+                    if co is not None:
+                        out[d] = _row(analyze(co, s), ids)
+                except Exception:  # dati anomali a quella data: si salta
+                    continue
+        _extra[key] = out
+    return {d: r for d, r in _extra[key].items() if d in dates}
+
+
+def company(t: Table, ticker: str, t1: Optional[float] = None) -> list[dict]:
+    """Storia di un'azienda a ogni data: dalla tabella quando era nell'indice, altrimenti (se `t1` è dato)
+    calcolata al momento. `idx` dice se a quella data l'azienda era nell'S&P 500."""
+    points, missing = {}, []
     for d in t.dates:
         try:
             i = t.tickers[d].index(ticker)
         except ValueError:
+            missing.append(d)
             continue
-        out.append({"d": d.isoformat(), "ok": bool(t.ok[d][i]), "p": [_js(v) for v in t.params[d][i]],
-                    "v": [_js(v) for v in t.values[d][i]], "s": [_js(v) for v in t.scores[d][i]]})
-    return out
+        points[d] = _point(d, t.ok[d][i], t.params[d][i], t.values[d][i], t.scores[d][i], True)
+    if t1 is not None and missing:
+        for d, (ok, p, v, s) in _outside(t, ticker, t1, missing).items():
+            points[d] = _point(d, ok, p, v, s, False)
+    return [points[d] for d in sorted(points)]
 
 
 def nearest(t: Table, wanted: Optional[date]) -> date:

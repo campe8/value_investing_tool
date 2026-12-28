@@ -105,12 +105,20 @@ class Dataset:
         return self.returns.get(d, {})
 
 
+def _code_stamp() -> str:
+    """Impronta del codice che costruisce le fotografie dai bilanci standard: se cambia, i pacchetti dati
+    vanno ricalcolati (un cambio delle regole dei campi standard arriva invece come dato, con il batch)."""
+    return hashlib.sha1((Path(__file__).parent / "history.py").read_bytes()).hexdigest()[:10]
+
+
 def _data_stamp() -> str:
     """Impronta dei dati nel DB: cambia quando si scaricano prezzi, bilanci o composizione dell'indice."""
     with db._conn() as c:
         # Al giorno: aprire il grafico di un titolo aggiorna i suoi prezzi, ma non deve far ricalcolare tutto
-        r = c.execute("SELECT COUNT(*) n, MAX(prices_updated_at)::date p, MAX(sec_updated_at)::date s "
-                      "FROM companies").fetchone()
+        # Solo le aziende passate dall'S&P 500: analizzarne un'altra (Focus, Bilancio) non invalida le cache
+        r = c.execute("SELECT COUNT(*) n, MAX(prices_updated_at)::date p, MAX(standard_updated_at) s "
+                      "FROM companies WHERE ticker IN (SELECT ticker FROM sp500_componenti "
+                      "UNION SELECT added FROM sp500_modifiche UNION SELECT removed FROM sp500_modifiche)").fetchone()
         m = c.execute("SELECT COUNT(*) n FROM sp500_modifiche").fetchone()
     return f"{r['n']}|{r['p']}|{r['s']}|{m['n']}"
 
@@ -131,8 +139,6 @@ def _universe_spec(universe: str, dates: list[date]) -> tuple[list[str], Callabl
 
 
 def build_dataset(universe: str, cfg: Config, progress: Callable[[str], None] = lambda s: None) -> Dataset:
-    from . import data_provider
-
     dates = quarter_dates(cfg.start, cfg.end)
     tickers, members_at = _universe_spec(universe, dates)
     progress(f"Caricamento di {len(tickers)} titoli dal DB…")
@@ -140,9 +146,10 @@ def build_dataset(universe: str, cfg: Config, progress: Callable[[str], None] = 
         loaded = [h for h in ex.map(history.load, tickers) if h is not None]
     hist = {h.ticker: h for h in loaded}
 
-    if db.last_price_date(cfg.benchmark) is None:
-        data_provider.update_prices(cfg.benchmark)
     bp = db.get_prices(cfg.benchmark)
+    if not bp:
+        raise ValueError(f"Prezzi del riferimento {cfg.benchmark} non presenti nel DB: lanciare il batch "
+                         "(python -m vit.batch)")
     b_dates, b_adj = [p["date"] for p in bp], [p["adj_close"] for p in bp]
 
     def bench_ret(d0, d1):
@@ -183,7 +190,7 @@ def dataset_path(universe: str, cfg: Config) -> Path:
     """File di cache: dipende dai dati nel DB (impronta) e da universo, trimestri, T1, riferimento."""
     dates = quarter_dates(cfg.start, cfg.end)
     key = [universe, dates[0].isoformat() if dates else "", dates[-1].isoformat() if dates else "",
-           cfg.t1_years, cfg.benchmark, 3]
+           cfg.t1_years, cfg.benchmark, 3, _code_stamp()]
     return CACHE_DIR / f"{universe}_{_hash(_data_stamp())}_{_hash(key)}.pkl"
 
 

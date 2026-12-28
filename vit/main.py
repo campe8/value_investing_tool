@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import data_provider, db, views
+from . import db, history, views
 from .analysis import Settings, analyze
 from .universes import UNIVERSES
 
@@ -71,7 +71,6 @@ class ScreenIn(BaseModel):
     universe: Optional[str] = None
     tickers: list[str] = []
     settings: SettingsIn = SettingsIn()
-    refresh: bool = False
 
 
 class RangeIn(BaseModel):
@@ -125,12 +124,26 @@ class StrategyIn(BaseModel):
         return out
 
 
-def _analyze_ticker(ticker: str, s: Settings, refresh: bool = False) -> dict:
+ANALYZE_YEARS = 5  # anni di bilancio per "Analizza titolo" e screener (come il T1 predefinito)
+
+
+def _missing(ticker: str, message: str) -> HTTPException:
+    """Dati assenti nel DB: l'interfaccia offre di aggiungere l'azienda all'elenco del batch."""
+    return HTTPException(404, {"message": message, "ticker": ticker, "missing": True})
+
+
+def _data_dates(ticker: str) -> dict:
+    row = db.get_company(ticker) or {}
+    iso = lambda d: d.isoformat(timespec="seconds") if d else None
+    return {"quote": iso(row.get("quote_updated_at")), "fundamentals": iso(row.get("standard_updated_at"))}
+
+
+def _analyze_ticker(ticker: str, s: Settings) -> dict:
     try:
-        co = data_provider.get_company(ticker, use_cache=not refresh)
-        return analyze(co, s) | {"data_updated": data_provider.data_dates(co.ticker)}
-    except data_provider.DataError as e:
-        return {"ticker": ticker.upper(), "error": str(e)}
+        co = history.company(ticker, ANALYZE_YEARS)
+        return analyze(co, s) | {"data_updated": _data_dates(co.ticker)}
+    except history.DataMissing as e:
+        return {"ticker": ticker.strip().upper(), "error": str(e), "missing": True}
     except db.DatabaseError:
         raise  # problema generale, non del singolo titolo
     except Exception as e:  # un titolo problematico non deve bloccare lo screening
@@ -154,7 +167,7 @@ def _resolve_tickers(req: ScreenIn) -> list[str]:
 def _screen(req: ScreenIn) -> list[dict]:
     s = req.settings.to_settings()
     with ThreadPoolExecutor(max_workers=6) as ex:
-        return list(ex.map(lambda t: _analyze_ticker(t, s, req.refresh), _resolve_tickers(req)))
+        return list(ex.map(lambda t: _analyze_ticker(t, s), _resolve_tickers(req)))
 
 
 @app.get("/api/companies")
@@ -164,48 +177,71 @@ def companies():
 
 
 @app.get("/api/statements/{ticker}")
-def statements(ticker: str, source: Optional[Literal["sec", "yahoo"]] = None, refresh: bool = False):
-    """Bilancio (conto economico, stato patrimoniale, cash flow).
+def statements(ticker: str, source: Optional[Literal["standard", "sec", "sec_voci", "yahoo"]] = None):
+    """Bilancio (conto economico, stato patrimoniale, cash flow), solo dal DB.
 
-    `source`: "sec" = storico completo dalla SEC (società USA, in USD), "yahoo" = tutte le voci
-    di Yahoo Finance degli ultimi anni, nella valuta di bilancio. Predefinito: SEC se disponibile.
+    `source`: "standard" = campi standard (le tabelle usate da tutti i motori, qualunque sia la fonte),
+    "sec_voci" = voci US-GAAP originali, "yahoo" = voci Yahoo originali (aree di appoggio dei batch).
     """
-    try:
-        co = data_provider.get_company(ticker, use_cache=not refresh)
-    except data_provider.DataError as e:
-        raise HTTPException(404, str(e))
-    row = db.get_company(co.ticker)
+    t = ticker.strip().upper()
+    row = db.get_company(t)
+    if row is None:
+        raise _missing(t, f"{t} non è nel database: aggiungila all'elenco delle aziende seguite, i dati "
+                          "arriveranno con il prossimo aggiornamento notturno.")
     has_sec = row.get("sec_updated_at") is not None
-    if source == "sec" and not has_sec:
-        raise HTTPException(404, f"Nessun bilancio SEC per {co.ticker} (disponibile solo per le società USA)")
-    source = source or ("sec" if has_sec else "yahoo")
+    has_yahoo = row.get("fundamentals_updated_at") is not None
+    available = ["standard"] + (["sec_voci"] if has_sec else []) + (["yahoo"] if has_yahoo else [])
+    source = "standard" if source in (None, "sec") or source not in available else source
     iso = lambda d: d.isoformat(timespec="seconds") if d else None
-    if source == "sec":
+    view = views.statements_view(t, source)
+    if source == "standard":
+        currency, updated = view.pop("currency", None) or row["financial_currency"] or row["currency"], iso(row["standard_updated_at"])
+    elif source == "sec_voci":
         currency, updated = "USD", iso(row["sec_updated_at"])
     else:
-        currency, updated = row["financial_currency"] or row["currency"], data_provider.data_dates(co.ticker)["fundamentals"]
-    return {"ticker": co.ticker, "name": co.name, "currency": currency, "quote_currency": row["currency"],
-            "source": source, "sources": ["sec", "yahoo"] if has_sec else ["yahoo"], "updated": updated,
-            **views.statements_view(co.ticker, source)}
+        currency, updated = row["financial_currency"] or row["currency"], iso(row["fundamentals_updated_at"])
+    return {"ticker": t, "name": row["name"] or t, "currency": currency, "quote_currency": row["currency"],
+            "source": source, "sources": available, "updated": updated, **view}
 
 
 @app.get("/api/prices/{ticker}")
 def prices(ticker: str, start: Optional[date] = None, end: Optional[date] = None,
-           interval: Literal["1d", "1wk", "1mo", "1y"] = "1d", refresh: bool = False):
-    """Storico prezzi (OHLC, chiusura rettificata, volume, dividendi, split)."""
-    try:
-        rows = data_provider.get_prices(ticker, start, end, interval, refresh)
-    except data_provider.DataError as e:
-        raise HTTPException(404, str(e))
-    co = db.get_company(ticker.strip().upper()) or {}
-    return {"ticker": ticker.strip().upper(), "name": co.get("name"), "currency": co.get("currency"), "interval": interval,
+           interval: Literal["1d", "1wk", "1mo", "1y"] = "1d"):
+    """Storico prezzi (OHLC, chiusura rettificata, volume, dividendi, split), solo dal DB."""
+    t = ticker.strip().upper()
+    co = db.get_company(t)
+    rows = db.get_prices(t, start, end, interval) if co else []
+    if not rows and (co is None or db.last_price_date(t) is None):
+        raise _missing(t, f"Storico prezzi di {t} non presente nel database: aggiungila all'elenco delle aziende "
+                          "seguite, i dati arriveranno con il prossimo aggiornamento notturno.")
+    return {"ticker": t, "name": co.get("name"), "currency": co.get("currency"), "interval": interval,
             "updated": co["prices_updated_at"].isoformat(timespec="seconds") if co.get("prices_updated_at") else None,
             "prices": rows}
 
 
+class FollowIn(BaseModel):
+    ticker: str = Field(..., min_length=1, max_length=20)
+
+
+@app.get("/api/seguite")
+def followed():
+    """Aziende aggiunte dall'utente all'elenco dei batch, con lo stato dei dati."""
+    return db.followed()
+
+
+@app.post("/api/seguite")
+def follow(req: FollowIn):
+    """Aggiunge un'azienda all'elenco dei batch (nessun download ora: i dati arrivano col batch notturno)."""
+    t = req.ticker.strip().upper()
+    db.add_followed(t)
+    return {"ticker": t, "message": f"{t} aggiunta: i dati arriveranno con il prossimo aggiornamento notturno "
+                                    "(o lanciando a mano `python -m vit.batch`)."}
+
+
 @app.get("/api/db/status")
 def db_status():
-    return db.status()
+    last = db.last_batch()
+    return db.status() | {"last_batch": last}
 
 
 @app.get("/api/universes")
@@ -216,12 +252,13 @@ def universes():
 @app.get("/api/analyze/{ticker}")
 def analyze_one(ticker: str, discount_rate: float = 0.10, target_return: float = 0.15,
                 min_margin_of_safety: float = 0.25, max_growth: float = 0.15,
-                terminal_growth: float = 0.03, exit_multiple: float = 15.0, refresh: bool = False):
+                terminal_growth: float = 0.03, exit_multiple: float = 15.0):
     s = SettingsIn(discount_rate=discount_rate, target_return=target_return, min_margin_of_safety=min_margin_of_safety,
                    max_growth=max_growth, terminal_growth=terminal_growth, exit_multiple=exit_multiple).to_settings()
-    r = _analyze_ticker(ticker, s, refresh)
+    r = _analyze_ticker(ticker, s)
     if "error" in r:
-        raise HTTPException(404, r["error"])
+        raise _missing(r["ticker"], r["error"] + (": aggiungila all'elenco delle aziende seguite, i dati arriveranno "
+                                                  "con il prossimo aggiornamento notturno." if "non è nel database" in r["error"] else ""))
     return r
 
 
@@ -466,9 +503,8 @@ def strategies_last_backtest(sid: int):
 
 
 @app.get("/api/strategies/{sid}/export")
-def strategies_export(sid: int, fmt: Literal["json", "md"] = Query("json", alias="format")):
-    """Scarica la strategia in un file autodescrittivo (JSON per altri programmi, Markdown per le chat),
-    con regole, parametri, ottimizzazione e ultimo backtest."""
+def strategies_export(sid: int, fmt: Literal["json", "csv"] = Query("json", alias="format")):
+    """Scarica la composizione del portafoglio trimestre per trimestre (titoli e pesi dell'ultimo backtest)."""
     import json
     import re
 
@@ -476,16 +512,16 @@ def strategies_export(sid: int, fmt: Literal["json", "md"] = Query("json", alias
 
     st = _strategy_or_404(sid)
     run = db.latest_backtest(sid)
-    oid = ((run or {}).get("config") or {}).get("optimization_id")
-    opt = db.get_optimization(oid) if oid else None
-    doc = export.document(st, run, opt if opt and opt["status"] == "completata" else None)
+    if run is None:
+        raise HTTPException(404, "Nessun backtest eseguito per questa strategia")
+    doc = export.document(st["name"], run["quarters"] or [])
     slug = re.sub(r"[^a-z0-9]+", "_", (st["name"] or "strategia").lower()).strip("_") or "strategia"
-    if fmt == "md":
-        body, mime = export.to_markdown(doc), "text/markdown; charset=utf-8"
+    if fmt == "csv":
+        body, mime = export.to_csv(doc), "text/csv; charset=utf-8"
     else:
         body, mime = json.dumps(doc, ensure_ascii=False, indent=2, default=str), "application/json; charset=utf-8"
     return Response(body, media_type=mime,
-                    headers={"Content-Disposition": f'attachment; filename="strategia_{sid}_{slug}.{fmt}"'})
+                    headers={"Content-Disposition": f'attachment; filename="portafoglio_{sid}_{slug}.{fmt}"'})
 
 
 def _selection_context(sid: int, when: Optional[str]):
@@ -596,13 +632,23 @@ def focus_date(date_: Optional[str] = Query(None, alias="date"), t1: float = 5):
 
 @app.get("/api/focus/company/{ticker}")
 def focus_company(ticker: str, t1: float = 5):
-    """Parametri e indicatori di un'azienda a ogni trimestre in cui era nell'S&P 500."""
+    """Parametri e indicatori di un'azienda a ogni trimestre dal 2012, anche fuori dall'S&P 500 (solo dal DB:
+    per le aziende fuori indice si calcolano al momento dai loro bilanci standard)."""
     from . import focus
 
     ticker = ticker.strip().upper()
-    hist = focus.company(_focus_table(t1), ticker)
+    table = _focus_table(t1)
+    try:
+        hist = focus.company(table, ticker, t1)
+    except history.DataMissing as e:
+        raise _missing(ticker, str(e))
     if not hist:
-        raise HTTPException(404, f"{ticker}: mai presente nell'S&P 500 con dati utilizzabili dal 2012")
+        if db.get_company(ticker) is None or not db.get_standard_exists(ticker):
+            raise _missing(ticker, f"{ticker} non è nel database: aggiungila all'elenco delle aziende seguite, i dati "
+                                   "arriveranno con il prossimo aggiornamento notturno.")
+        if len(db.get_prices(ticker)) < 250:
+            raise _missing(ticker, f"{ticker}: storico prezzi insufficiente nel database")
+        raise HTTPException(404, f"{ticker}: bilanci insufficienti per calcolare i parametri dal 2012")
     with db._conn() as c:
         row = c.execute("SELECT name, sector FROM companies WHERE ticker = %s", (ticker,)).fetchone()
     return {"ticker": ticker, "name": row["name"] if row else None, "sector": row["sector"] if row else None,

@@ -4,34 +4,25 @@ from datetime import date
 import pytest
 
 from vit import backtest, history
-from vit.history import TickerHistory, _Versions
+from vit.history import TickerHistory
 from vit.models import CompanyData
 from vit.strategies import Limits, Strategy, equal_weights, let_run, score_weights
 
 
-def versions(*pairs):
-    v = _Versions()
-    for filed, value in pairs:
-        v.filed.append(filed)
-        v.values.append(value)
-    return v
-
-
 def make_history(splits=()):
+    """Tre esercizi in campi standard; il 2021 viene corretto nel 2023 (seconda versione)."""
     fy = [date(2019, 12, 31), date(2020, 12, 31), date(2021, 12, 31)]
-    annual, instant = {}, {}
+    versions = {}
     for i, e in enumerate(fy):
         filed = date(e.year + 1, 2, 20)
-        annual[("Revenues", e)] = versions((filed, 1000.0 + 100 * i))
-        annual[("NetIncomeLoss", e)] = versions((filed, 100.0 + 10 * i))
-        annual[("WeightedAverageNumberOfDilutedSharesOutstanding", e)] = versions((filed, 50.0))
-        instant[("StockholdersEquity", e)] = versions((filed, 500.0))
-    # Il 2021 viene corretto nel 2023: prima di allora si deve vedere il valore originale
-    annual[("NetIncomeLoss", fy[2])] = versions((date(2022, 2, 20), 120.0), (date(2023, 3, 1), 90.0))
+        versions[e] = [(filed, {"ricavi": 1000.0 + 100 * i, "utile_netto": 100.0 + 10 * i,
+                                "azioni_medie_diluite": 50.0, "patrimonio_netto": 500.0})]
+    versions[fy[2]][0][1]["utile_netto"] = 120.0
+    versions[fy[2]].append((date(2023, 3, 1), versions[fy[2]][0][1] | {"utile_netto": 90.0}))
     days = [date(2019, 1, 1), date(2022, 1, 3), date(2022, 6, 30), date(2023, 6, 30)]
     return TickerHistory(
-        ticker="TST", name="Test", sector="Industrials", industry=None, country="US",
-        annual=annual, instant=instant, fy_ends=[(e, date(e.year + 1, 2, 20)) for e in fy],
+        ticker="TST", name="Test", sector="Industrials", industry=None, country="US", currency="USD",
+        versions=versions, fy_ends=[(e, date(e.year + 1, 2, 20)) for e in fy],
         price_dates=days, closes=[10.0, 20.0, 22.0, 25.0], adj_closes=[10.0, 20.0, 22.0, 25.0],
         dividends=[(date(2022, 5, 1), 0.5)], splits=list(splits))
 
@@ -70,6 +61,13 @@ def test_inconsistent_share_count_is_rejected():
     h = make_history()
     h.share_ratio = 1e-4  # azioni di un'altra classe: capitalizzazione assurda
     assert h.snapshot(date(2022, 7, 1), 5) is None
+
+
+def test_statements_converted_to_quote_currency():
+    h = make_history()
+    h.fx = 2.0  # bilancio in un'altra valuta
+    y = h.years_as_of(date(2022, 6, 30), 5)[-1]
+    assert y.revenue == 2400.0 and y.diluted_shares == 50.0  # le azioni non si convertono
 
 
 def test_no_snapshot_without_recent_price():

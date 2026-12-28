@@ -1,21 +1,24 @@
 """Base dati PostgreSQL con i dati scaricati dal fornitore.
 
-Tabelle:
+Il backend legge solo da qui: tutte le tabelle sono scritte dai processi batch (`vit/batch.py`).
+
+Tabelle lette dall'applicazione:
 - `companies`          anagrafica + quotazione (prezzo, capitalizzazione, azioni, dividendo)
 - `conto_economico`    \
-- `stato_patrimoniale`  > bilanci annuali completi: tutte le voci di Yahoo Finance, una riga per
-- `cash_flow`          /  (ticker, anno), nella valuta di bilancio (`companies.financial_currency`)
+- `stato_patrimoniale`  > bilanci standardizzati, stessi campi per tutte le aziende e fonti (`vit/bilanci.py`)
+- `cash_flow`          /
 - `storico_prezzi`     prezzi giornalieri (OHLC, chiusura rettificata, volume, dividendi, split)
 - `fx_rates`           tassi di cambio
+- `aziende_seguite`    aziende aggiunte dall'utente all'elenco del batch
+- `batch_esecuzioni`   registro dei batch
+
+Aree di appoggio (dati grezzi dei fornitori, usate dai batch per costruire i bilanci standard):
+- `fatti_sec`                 voci US-GAAP depositate alla SEC, con data di deposito
+- `yahoo_conto_economico`     \
+- `yahoo_stato_patrimoniale`   > tutte le voci di Yahoo Finance, una riga per (ticker, anno), nella valuta
+- `yahoo_cash_flow`           /  di bilancio, nomi Yahoo in snake_case e segni originali
+
 - `schema_info`        versione dello schema (per le migrazioni)
-
-I bilanci sono una copia fedele del fornitore: nomi delle voci di Yahoo in snake_case
-(`TotalRevenue` -> `total_revenue`) e segni originali (le uscite di cassa sono negative).
-Le voci usate dall'analisi vengono ricavate in lettura da `data_provider`.
-
-Quotazioni e bilanci hanno date di aggiornamento separate, così un prezzo scaduto
-non obbliga a riscaricare i bilanci. Gli anni già salvati non vengono cancellati:
-lo storico si allunga nel tempo oltre i 4-5 anni forniti da Yahoo.
 
 Connessione: variabile d'ambiente `DATABASE_URL` (anche da file `.env`), es.
     postgresql://vit:password@localhost:5432/vit
@@ -31,7 +34,7 @@ from typing import Optional
 
 from . import statement_fields
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 MAX_IDENTIFIER = 63  # limite di PostgreSQL per i nomi di colonna
 
 
@@ -42,18 +45,18 @@ def column_name(key: str) -> str:
     return name[:MAX_IDENTIFIER].rstrip("_")
 
 
-# Sezioni del bilancio: tabella -> colonne (dal catalogo Yahoo)
+# Tabelle di appoggio dei bilanci Yahoo: tabella -> colonne (dal catalogo Yahoo)
 STATEMENTS: dict[str, list[str]] = {
-    "conto_economico": [column_name(k) for k in statement_fields.CONTO_ECONOMICO],
-    "stato_patrimoniale": [column_name(k) for k in statement_fields.STATO_PATRIMONIALE],
-    "cash_flow": [column_name(k) for k in statement_fields.CASH_FLOW],
+    "yahoo_conto_economico": [column_name(k) for k in statement_fields.CONTO_ECONOMICO],
+    "yahoo_stato_patrimoniale": [column_name(k) for k in statement_fields.STATO_PATRIMONIALE],
+    "yahoo_cash_flow": [column_name(k) for k in statement_fields.CASH_FLOW],
 }
 for _t, _cols in STATEMENTS.items():
     assert len(_cols) == len(set(_cols)), f"nomi di colonna duplicati in {_t}"
 
 QUOTE_FIELDS = ["name", "sector", "industry", "country", "currency", "financial_currency",
                 "price", "market_cap", "shares_outstanding", "dividend_per_share"]
-_META_COLUMNS = {"ticker", "year", "updated_at"}
+_META_COLUMNS = {"ticker", "year", "updated_at", "period_end"}
 
 BASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_info (
@@ -96,6 +99,7 @@ CREATE TABLE IF NOT EXISTS storico_prezzi (
 );
 ALTER TABLE companies ADD COLUMN IF NOT EXISTS cik INTEGER;
 ALTER TABLE companies ADD COLUMN IF NOT EXISTS sec_updated_at TIMESTAMPTZ;
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS standard_updated_at TIMESTAMPTZ;  -- ultimo ricalcolo dei bilanci standard
 -- Dati di bilancio depositati alla SEC (EDGAR, XBRL): un valore per voce, periodo e documento.
 -- La data di deposito (`filed`) permette di sapere cosa era noto a una certa data.
 CREATE TABLE IF NOT EXISTS fatti_sec (
@@ -112,6 +116,19 @@ CREATE TABLE IF NOT EXISTS fatti_sec (
     fp         TEXT
 );
 CREATE INDEX IF NOT EXISTS fatti_sec_ticker_tag ON fatti_sec (ticker, tag);
+-- Aziende aggiunte dall'utente all'elenco dei batch (oltre a S&P 500 e universi predefiniti)
+CREATE TABLE IF NOT EXISTS aziende_seguite (
+    ticker   TEXT PRIMARY KEY,
+    added_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Registro dei processi batch
+CREATE TABLE IF NOT EXISTS batch_esecuzioni (
+    id          SERIAL PRIMARY KEY,
+    started_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at TIMESTAMPTZ,
+    status      TEXT NOT NULL,     -- in corso | completato | errore
+    summary     JSONB
+);
 -- Strategie definite dall'utente (scheda "Strategie")
 CREATE TABLE IF NOT EXISTS strategie (
     id          SERIAL PRIMARY KEY,
@@ -190,6 +207,7 @@ STATEMENT_TABLE = """
 CREATE TABLE IF NOT EXISTS {table} (
     ticker     TEXT NOT NULL REFERENCES companies(ticker) ON DELETE CASCADE,
     year       INTEGER NOT NULL,
+    period_end DATE,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (ticker, year)
 )
@@ -241,18 +259,30 @@ def _get_pool():
 
 
 def _init_schema(c) -> None:
+    from .bilanci import SCHEMA as STANDARD_SCHEMA
+
     c.execute(BASE_SCHEMA)
     row = c.execute("SELECT version FROM schema_info").fetchone()
     version = row["version"] if row else 0
     if version < 2:
         # v0 -> v2: le vecchie tabelle con le sole voci essenziali vengono sostituite da quelle
         # complete; azzerando la data dei bilanci, vengono riscaricati al primo utilizzo.
-        c.execute("DROP TABLE IF EXISTS financials, conto_economico, stato_patrimoniale, cash_flow")
+        old = [t for t in ("conto_economico", "stato_patrimoniale", "cash_flow") if "year" in _existing_columns(c, t)]
+        c.execute(f"DROP TABLE IF EXISTS {', '.join(['financials', *old, *STATEMENTS])}")
         c.execute("UPDATE companies SET fundamentals_updated_at = NULL")
+    if version < 8:
+        # v8: le tabelle con le voci Yahoo diventano aree di appoggio (`yahoo_*`); i nomi
+        # conto_economico / stato_patrimoniale / cash_flow passano ai bilanci standardizzati.
+        for t in ("conto_economico", "stato_patrimoniale", "cash_flow"):
+            if "year" in _existing_columns(c, t):
+                c.execute(f"ALTER TABLE {t} RENAME TO yahoo_{t}")
+                c.execute(f"ALTER TABLE yahoo_{t} RENAME CONSTRAINT {t}_pkey TO yahoo_{t}_pkey")
     for table, cols in STATEMENTS.items():
         c.execute(STATEMENT_TABLE.format(table=table))
+        c.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS period_end DATE")
         _columns[table] = _existing_columns(c, table)
         _add_columns(c, table, cols)
+    c.execute(STANDARD_SCHEMA)
     c.execute(sec_views_sql())
     if version < 7:
         # v7: revisione dei parametri delle strategie. Le ipotesi di valutazione diventano fisse e i
@@ -354,18 +384,98 @@ def get_company(ticker: str) -> Optional[dict]:
         return c.execute("SELECT * FROM companies WHERE ticker = %s", (ticker,)).fetchone()
 
 
-def get_statements(ticker: str) -> dict[str, dict[int, dict[str, float]]]:
-    """Bilanci salvati: {tabella: {anno: {voce: valore}}} (solo voci valorizzate)."""
+def get_yahoo_statements(ticker: str, with_period_end: bool = True) -> dict[str, dict[int, dict]]:
+    """Bilanci Yahoo dell'area di appoggio: {tabella: {anno: {voce: valore}}} (solo voci valorizzate;
+    con `with_period_end` anche la data di fine esercizio, chiave `period_end`)."""
     from psycopg import sql
 
-    out: dict[str, dict[int, dict[str, float]]] = {}
+    out: dict[str, dict[int, dict]] = {}
     with _conn() as c:
         for table in STATEMENTS:
             rows = c.execute(sql.SQL("SELECT * FROM {} WHERE ticker = %s ORDER BY year").format(
                 sql.Identifier(table)), (ticker,)).fetchall()
             out[table] = {r["year"]: {k: v for k, v in r.items() if k not in _META_COLUMNS and v is not None}
+                          | ({"period_end": r["period_end"]} if with_period_end and r["period_end"] else {})
                           for r in rows}
     return out
+
+
+# --- Bilanci standardizzati (vit/bilanci.py) ----------------------------------
+
+def save_standard(ticker: str, versions: list[dict]) -> None:
+    """Sostituisce le versioni standardizzate dell'azienda nelle tre tabelle."""
+    from psycopg.types.json import Jsonb
+
+    from .bilanci import SECTIONS
+
+    with _conn() as c:
+        for table, keys in SECTIONS.items():
+            c.execute(f"DELETE FROM {table} WHERE ticker = %s", (ticker,))
+            cols = ["ticker", "period_end", "filed", "fiscal_year", "source", "currency", *keys, "fonti"]
+            with c.cursor() as cur, cur.copy(f"COPY {table} ({', '.join(cols)}) FROM STDIN") as cp:
+                for v in versions:
+                    fonti = {k: v["fonti"][k] for k in keys if k in v["fonti"]}
+                    cp.write_row([ticker, v["period_end"], v["filed"], v["fiscal_year"], v["source"], v["currency"],
+                                  *(v["values"].get(k) for k in keys), Jsonb(fonti)])
+        c.execute("UPDATE companies SET standard_updated_at = now() WHERE ticker = %s", (ticker,))
+
+
+def get_standard(ticker: str) -> list[dict]:
+    """Versioni standardizzate: una per (fine esercizio, pubblicazione), con i campi delle tre tabelle."""
+    from .bilanci import SECTIONS
+
+    tables = list(SECTIONS)
+    sel = ", ".join(f"{t[0]}{i}.{k}" for i, t in enumerate(tables) for k in SECTIONS[t])
+    joins = " ".join(f"LEFT JOIN {t} {t[0]}{i} USING (ticker, period_end, filed)" for i, t in enumerate(tables[1:], 1))
+    fonti = " || ".join(f"COALESCE({t[0]}{i}.fonti, '{{}}'::jsonb)" for i, t in enumerate(tables))
+    q = (f"SELECT c0.period_end, c0.filed, c0.source, c0.currency, {fonti} AS fonti, {sel} "
+         f"FROM {tables[0]} c0 {joins} WHERE c0.ticker = %s ORDER BY c0.period_end, c0.filed")
+    with _conn() as c:
+        rows = c.execute(q, (ticker,)).fetchall()
+    keys = [k for t in tables for k in SECTIONS[t]]
+    return [{"period_end": r["period_end"], "filed": r["filed"], "source": r["source"], "currency": r["currency"],
+             "fonti": r["fonti"] or {}, "values": {k: r[k] for k in keys if r[k] is not None}} for r in rows]
+
+
+def get_standard_exists(ticker: str) -> bool:
+    with _conn() as c:
+        return c.execute("SELECT 1 FROM conto_economico WHERE ticker = %s LIMIT 1", (ticker,)).fetchone() is not None
+
+
+def tickers_with_standard() -> list[str]:
+    with _conn() as c:
+        return [r["ticker"] for r in c.execute("SELECT DISTINCT ticker FROM conto_economico ORDER BY 1").fetchall()]
+
+
+# --- Aziende seguite e registro dei batch ---------------------------------------
+
+def add_followed(ticker: str) -> None:
+    with _conn() as c:
+        c.execute("INSERT INTO aziende_seguite (ticker) VALUES (%s) ON CONFLICT DO NOTHING", (ticker,))
+
+
+def followed() -> list[dict]:
+    with _conn() as c:
+        return c.execute("SELECT s.ticker, s.added_at, c.name, c.standard_updated_at FROM aziende_seguite s "
+                         "LEFT JOIN companies c USING (ticker) ORDER BY s.added_at DESC").fetchall()
+
+
+def batch_start() -> int:
+    with _conn() as c:
+        return c.execute("INSERT INTO batch_esecuzioni (status) VALUES ('in corso') RETURNING id").fetchone()["id"]
+
+
+def batch_finish(bid: int, status: str, summary: dict) -> None:
+    from psycopg.types.json import Jsonb
+
+    with _conn() as c:
+        c.execute("UPDATE batch_esecuzioni SET status = %s, summary = %s, finished_at = now() WHERE id = %s",
+                  (status, Jsonb(summary), bid))
+
+
+def last_batch() -> Optional[dict]:
+    with _conn() as c:
+        return c.execute("SELECT * FROM batch_esecuzioni ORDER BY id DESC LIMIT 1").fetchone()
 
 
 def save_company(ticker: str, quote: dict,
@@ -392,7 +502,7 @@ def save_company(ticker: str, quote: dict,
             years = {y: v for y, v in years.items() if v}
             if not years:
                 continue
-            new_cols = {col for v in years.values() for col in v}
+            new_cols = {col for v in years.values() for col in v} - {"period_end"}
             if new_cols - _columns[table]:
                 with _ddl_lock:
                     _add_columns(c, table, sorted(new_cols))
@@ -400,7 +510,7 @@ def save_company(ticker: str, quote: dict,
             c.execute(sql.SQL("DELETE FROM {} WHERE ticker = %s AND year = ANY(%s)").format(tid),
                       (ticker, list(years)))
             for year, values in sorted(years.items()):
-                names = ["ticker", "year", *values]
+                names = ["ticker", "year", *values]  # `period_end` (data) va nella sua colonna
                 c.execute(sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
                     tid, sql.SQL(", ").join(map(sql.Identifier, names)),
                     sql.SQL(", ").join(sql.Placeholder() * len(names))), [ticker, year, *values.values()])
@@ -630,8 +740,8 @@ def status() -> dict:
         co = c.execute("SELECT COUNT(*) n, MIN(quote_updated_at) q_old, MAX(quote_updated_at) q_new, "
                        "MIN(fundamentals_updated_at) f_old, MAX(fundamentals_updated_at) f_new "
                        "FROM companies").fetchone()
-        fin = c.execute("SELECT COUNT(*) n, MIN(year) y0, MAX(year) y1 FROM ("
-                        + " UNION ".join(f"SELECT ticker, year FROM {t}" for t in STATEMENTS) + ") y").fetchone()
+        fin = c.execute("SELECT COUNT(*) n, MIN(fiscal_year) y0, MAX(fiscal_year) y1 FROM "
+                        "(SELECT DISTINCT ticker, fiscal_year FROM conto_economico) y").fetchone()
         tables = {t: {"rows": c.execute(f"SELECT COUNT(*) n FROM {t}").fetchone()["n"],
                       "columns": len(_columns[t] - _META_COLUMNS)} for t in STATEMENTS}
         fx = c.execute("SELECT COUNT(*) n FROM fx_rates").fetchone()
