@@ -366,7 +366,15 @@ function renderStatements() {
   const isSec = d.source === "sec_voci";
   const isStd = d.source === "standard";
   const q = stQuery.trim().toLowerCase();
-  const rows = sec.rows.filter((r) => (!stOnlyKey || r.key_item) && (!q || r.label.toLowerCase().includes(q)));
+  // Le intestazioni di gruppo (solo nei campi standard) restano se sotto hanno almeno una voce visibile
+  const filled = (r) => d.years.some((y) => r.values[y] != null);
+  const shown = sec.rows.filter((r) => r.header || (filled(r) && (!stOnlyKey || r.key_item) && (!q || r.label.toLowerCase().includes(q))));
+  const rows = shown.filter((r, i) => {
+    if (!r.header) return true;
+    const nxt = shown.slice(i + 1).find((x) => !x.header || x.level <= r.level);
+    return nxt && !nxt.header && !(r.level === 2 && (nxt.role === "totale" || nxt.role === "aggiuntiva"));
+  });
+  const fieldCount = (s) => s.rows.filter((r) => !r.header && filled(r)).length;
   const updated = d.updated ? new Date(d.updated).toLocaleDateString("it-IT") : "–";
   const conv = d.currency !== d.quote_currency
     ? ` Il titolo è quotato in ${esc(d.quote_currency)}: il bilancio è mostrato nella valuta in cui è pubblicato.` : "";
@@ -386,7 +394,7 @@ function renderStatements() {
       </div></div>` : ""}
     <nav class="subtabs" role="tablist">
       ${d.sections.map((s) => `<button type="button" role="tab" class="subtab${s.id === sec.id ? " active" : ""}" data-section="${s.id}"
-        aria-selected="${s.id === sec.id}">${esc(s.title)} <span class="count">${s.rows.length}</span></button>`).join("")}
+        aria-selected="${s.id === sec.id}">${esc(s.title)} <span class="count">${fieldCount(s)}</span></button>`).join("")}
     </nav>
     <div class="table-tools">
       <input id="st-search" type="search" placeholder="Cerca voce (es. revenue, debt, capex)" value="${esc(stQuery)}">
@@ -395,8 +403,10 @@ function renderStatements() {
     ${d.years.length ? `<div class="table-wrap statement-wrap"><table class="statement">
       <thead><tr><th>Voce</th>${d.years.map((y) => `<th class="num">${y}</th>`).join("")}</tr></thead>
       <tbody>${rows.map((r) => {
+        if (r.header) return `<tr class="grp grp${r.level}"><td>${esc(r.header)}</td><td colspan="${d.years.length}"></td></tr>`;
         const unit = unitFor(r.kind, d.currency);
-        return `<tr class="${r.key_item ? "key" : ""}"><td title="${esc(r.note || r.key)}">${esc(r.label)}${unit ? ` <span class="unit">${esc(unit)}</span>` : ""}</td>
+        const cls = r.role ? `r-${r.role}` : r.key_item ? "key" : "";
+        return `<tr class="${cls}"><td title="${esc(r.note || r.key)}">${r.role === "di_cui" ? `<span class="dicui">di cui</span> ` : ""}${esc(r.label)}${unit ? ` <span class="unit">${esc(unit)}</span>` : ""}</td>
           ${d.years.map((y) => { const v = r.values[y]; const src = r.sources?.[y];
             return `<td class="num${v != null && v < 0 ? " negv" : ""}"${src ? ` title="${esc(src)}"` : ""}>${fmtItem(v, r.kind)}</td>`; }).join("")}</tr>`;
       }).join("") || `<tr><td colspan="${d.years.length + 1}" class="hint">Nessuna voce corrisponde alla ricerca.</td></tr>`}</tbody>
@@ -405,8 +415,11 @@ function renderStatements() {
       ? `Campi standard, uguali per tutte le aziende, tutti gli anni e tutte le fonti (fonte di questa azienda:
         ${esc((d.origin || []).join(", ") || "–")}): ogni campo usa la prima voce disponibile tra le alternative (passa il
         mouse su un valore per vedere quale). Sono i soli dati di bilancio usati da analisi, screener, strategie, backtest
-        e pagina Focus, aggiornati dal batch notturno. Pagamenti (capex, dividendi, riacquisti) positivi; azioni e valori
-        per azione come dichiarati all'epoca, non rettificati per gli split successivi.${conv}`
+        e pagina Focus, aggiornati dal batch notturno. La tabella è quella del DB (tabelle conto_economico,
+        stato_patrimoniale, cash_flow, ordine delle righe da voci_bilancio): in ogni gruppo le voci sommate in verticale
+        danno il totale, costi e uscite sono negativi, le righe in corsivo ("Altre …") sono calcolate dal batch per le
+        voci non coperte dai campi standard, le righe "di cui" sono già comprese nella voce sopra. Azioni e valori per
+        azione come dichiarati all'epoca, non rettificati per gli split successivi.${conv}`
       : isSec
       ? `Bilanci annuali depositati alla SEC (formato XBRL, dal 2009 circa; i primi documenti riportano anche gli anni precedenti),
         nell'ultima versione depositata. Voci US-GAAP: un'azienda usa solo alcune delle voci alternative (es. ricavi).

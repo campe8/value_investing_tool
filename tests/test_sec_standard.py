@@ -40,7 +40,7 @@ def test_leases_payments_and_free_cash_flow():
                NetCashProvidedByUsedInOperatingActivities=500.0, PaymentsToAcquirePropertyPlantAndEquipment=-120.0,
                PaymentsOfDividends=-30.0)
     assert v["leasing_operativi"] == 100
-    assert v["capex"] == 120 and v["dividendi_pagati"] == 30  # pagamenti sempre positivi
+    assert v["capex"] == -120 and v["dividendi_pagati"] == -30  # uscite sempre negative
     assert v["free_cash_flow"] == 380
 
 
@@ -49,7 +49,7 @@ def test_operating_income_and_interest_fallbacks():
     assert v["reddito_operativo"] == 200 and src["reddito_operativo"] == "Ricavi − CostsAndExpenses"
     v, src = std(IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest=150.0,
                  InterestPaidNet=20.0)
-    assert v["interessi_passivi"] == 20
+    assert v["interessi_passivi"] == -20
     assert v["reddito_operativo"] == pytest.approx(170)
 
 
@@ -58,3 +58,19 @@ def test_cash_and_short_term_investments():
     assert v["cassa_e_investimenti"] == 50
     v, _ = std(CashAndCashEquivalentsAtCarryingValue=30.0)
     assert v["cassa_e_investimenti"] == 30
+
+
+def test_debt_from_convertibles_and_reit_items():
+    # Obbligazioni convertibili come unica voce di debito
+    v, _ = sec_standard.standardize({"ConvertibleLongTermNotesPayable": 4105.0, "ConvertibleNotesPayableCurrent": 0.0}.get)
+    assert v["debito_totale"] == 4105.0
+    # REIT: debito per tipo, nessuna voce di debito a lungo usuale
+    v, _ = sec_standard.standardize({"SeniorNotes": 16194.0, "UnsecuredDebt": 440.0, "SecuredDebt": 869.0,
+                                     "LineOfCredit": 899.0}.get)
+    assert v["debito_totale"] == 18402.0
+    # Totale già riportato in NotesPayable: le parti non si sommano di nuovo
+    v, _ = sec_standard.standardize({"NotesPayable": 5405.0, "UnsecuredDebt": 5045.0, "SecuredDebt": 360.0}.get)
+    assert v["debito_totale"] == 5405.0
+    # Con le voci usuali le voci dei REIT non contano
+    v, _ = sec_standard.standardize({"LongTermDebt": 1000.0, "SecuredDebt": 300.0}.get)
+    assert v["debito_totale"] == 1000.0

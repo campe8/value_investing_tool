@@ -120,6 +120,7 @@ def run(only: list[str] | None = None, force: bool = False, rebuild_only: bool =
     bid = db.batch_start()
     summary: dict = {"avvio": time.strftime("%Y-%m-%d %H:%M:%S")}
     try:
+        bilanci.save_catalogue()  # impaginazione dei prospetti (voci_bilancio), dal catalogo dei campi
         if rebuild_only:
             summary["ricalcolo"] = dict(rebuild_all(log))
         else:

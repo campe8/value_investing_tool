@@ -166,6 +166,20 @@ table.statement tr.key { display: table-row; width: auto; height: auto; border: 
 table.statement tr.key td { font-weight: 600; background: var(--surface-2); }
 table.statement tr:hover td { background: var(--surface-2); }
 .unit { font-size: 11px; font-weight: 400; color: var(--muted); }
+/* Campi standard raggruppati come in un prospetto di bilancio */
+table.statement tr.grp td { background: var(--surface); border-bottom: 0; }
+table.statement tr.grp1 td { padding-top: 16px; font-size: 11px; font-weight: 700; letter-spacing: .06em;
+  text-transform: uppercase; color: var(--accent); border-bottom: 2px solid var(--accent); }
+table.statement tr.grp2 td { padding-top: 10px; font-weight: 600; font-style: italic; color: var(--muted); }
+table.statement tr.grp:hover td { background: var(--surface); }
+table.statement tr.r-voce td:first-child, table.statement tr.r-aggiuntiva td:first-child,
+table.statement tr.r-altre td:first-child { padding-left: 24px; }
+table.statement tr.r-altre td { font-style: italic; color: var(--muted); }
+table.statement tr.r-di_cui td { color: var(--muted); font-size: 12px; }
+table.statement tr.r-di_cui td:first-child { padding-left: 44px; }
+.dicui { font-size: 10.5px; font-style: italic; }
+table.statement tr.r-subtotale td { font-weight: 600; border-top: 1px solid var(--border); }
+table.statement tr.r-totale td { font-weight: 700; border-top: 1.5px solid var(--text); background: var(--surface-2); }
 
 /* Storico prezzi */
 .filters { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; margin-bottom: 16px; }

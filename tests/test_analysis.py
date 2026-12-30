@@ -126,3 +126,16 @@ def test_negative_equity_moves_roe_weight_to_roic():
     ids = {c["id"]: c for c in r["checks"]}
     assert "roe" not in ids and ids["roic"]["weight"] == 4
     assert ids["debt_equity"]["score"] == 0
+
+
+def test_debt_payback_uses_gross_debt_over_free_cash_flow():
+    from dataclasses import replace
+
+    co = make_company(ni0=1000.0, growth=0.0)  # fcf = 950 ogni anno, debito 1000, cassa 800
+    co.years = [replace(y, total_debt=4750.0, cash=10_000.0) for y in co.years]
+    ch = next(c for c in analyze(co, Settings())["checks"] if c["id"] == "debt_payback")
+    assert ch["value"] == pytest.approx(5.0)  # 4750 / 950: la cassa non si toglie
+    assert ch["score"] == pytest.approx((5.0 - 8) / (1 - 8))
+    co.years = [replace(y, total_debt=None) for y in co.years]  # nessun debito a bilancio
+    ch = next(c for c in analyze(co, Settings())["checks"] if c["id"] == "debt_payback")
+    assert ch["value"] == 0.0 and ch["score"] == 1.0

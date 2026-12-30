@@ -1,6 +1,7 @@
 """Regole per portare i bilanci Yahoo Finance negli stessi campi standard dei bilanci SEC
 (`vit/sec_standard.py`). Le voci sono le colonne delle tabelle di appoggio `yahoo_*` (nomi Yahoo in
-snake_case, segni originali: le uscite di cassa sono negative e vengono rese positive dal motore).
+snake_case, segni originali). I segni si uniformano in `sec_standard.standardize`, uguale per tutte le fonti:
+costi e uscite di cassa vengono salvati negativi.
 
 Per i campi senza una voce Yahoo equivalente (es. leasing operativi) la regola manca e il campo resta vuoto.
 """
@@ -49,6 +50,7 @@ RULES: dict[str, tuple] = {
     "utili_trattenuti": ("retained_earnings",),
     "azioni_in_circolazione": ("ordinary_shares_number", "share_issued"),
     # Cash flow
+    "utile_netto_cf": ("net_income_from_continuing_operations", "@utile_netto"),
     "flusso_operativo": ("operating_cash_flow", "cash_flow_from_continuing_operating_activities"),
     "ammortamenti": ("depreciation_and_amortization", "depreciation_amortization_depletion"),
     "compensi_in_azioni": ("stock_based_compensation",),

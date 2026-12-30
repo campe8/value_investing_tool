@@ -68,6 +68,11 @@ SEC_STATO_PATRIMONIALE = [
     "OtherLongTermDebtNoncurrent",
     "LongTermLineOfCredit",
     "ConvertibleNotesPayable",
+    # Debito riportato con voci alternative: obbligazioni convertibili e debito dei REIT (bilancio non diviso
+    # tra corrente e non corrente)
+    "ConvertibleLongTermNotesPayable", "ConvertibleDebtNoncurrent", "ConvertibleNotesPayableCurrent",
+    "ConvertibleDebtCurrent", "NotesPayable", "SeniorNotes", "UnsecuredDebt", "SecuredDebt", "LineOfCredit",
+    "OtherNotesPayable",
     "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
     "DebtAndCapitalLeaseObligations",
     "DebtInstrumentCarryingAmount",

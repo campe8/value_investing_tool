@@ -46,7 +46,7 @@ def test_yahoo_versions_use_period_end_and_publication_delay(monkeypatch):
     })
     (v,) = bilanci._from_yahoo("ENI.MI", "EUR")
     assert v.period_end == date(2024, 6, 30) and v.filed == date(2024, 9, 28) and v.currency == "EUR"
-    assert v.values["ricavi"] == 50.0 and v.values["capex"] == 4.0 and v.values["free_cash_flow"] == 16.0
+    assert v.values["ricavi"] == 50.0 and v.values["capex"] == -4.0 and v.values["free_cash_flow"] == 16.0
     assert v.values["debito_totale"] == 10.0  # solo debito finanziario, come per la SEC
 
 

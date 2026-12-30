@@ -322,16 +322,21 @@ def build_checks(co: CompanyData, m: dict, s: Settings) -> list[dict]:
 
     # ---- 3. LIVELLO DI INDEBITAMENTO (Graham / Buffett)
     if not fin:
-        avg_oe = m["owner_earnings_avg"]
-        net_debt = (last.total_debt or 0) - (last.cash or 0)
-        if net_debt <= 0:
+        # Debito lordo (la cassa non si toglie: può servire all'attività, essere all'estero o andare in riacquisti,
+        # mentre il debito va comunque rimborsato o rifinanziato) diviso per il free cash flow medio degli ultimi
+        # 3 anni (flusso di cassa operativo − capex). Senza voci di debito a bilancio il debito vale 0.
+        debt = last.total_debt or 0
+        avg_fcf = _mean(_vals(ys[-3:], _fcf))
+        if debt <= 0:
             yrs, sc = 0.0, None
-        elif avg_oe and avg_oe > 0:
-            yrs, sc = net_debt / avg_oe, None
+        elif avg_fcf and avg_fcf > 0:
+            yrs, sc = debt / avg_fcf, None
         else:
-            yrs, sc = None, 0.0  # debito netto e flussi negativi: punteggio nullo
-        c.append(_scored("debt_payback", "debt", "Buffett", "Anni di cassa per ripagare il debito netto", yrs, 2, 8, 1,
-                         "Buffett preferisce aziende che potrebbero estinguere i debiti con pochi anni di flussi di cassa.",
+            yrs, sc = None, 0.0  # debito e flussi di cassa negativi: punteggio nullo
+        c.append(_scored("debt_payback", "debt", "Buffett", "Anni di free cash flow per ripagare il debito", yrs, 2, 8, 1,
+                         "Buffett preferisce aziende che potrebbero estinguere i debiti con pochi anni di flussi di cassa "
+                         "(la regola dei 3-4 anni di utili è di M. Buffett e D. Clark). Debito finanziario totale, senza "
+                         "togliere la cassa, diviso per il free cash flow medio degli ultimi 3 anni (flusso operativo − capex).",
                          fmt="years_num", score=sc))
         ebit = last.ebit if last.ebit is not None else last.operating_income
         cov = None

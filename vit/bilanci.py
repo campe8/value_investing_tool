@@ -41,7 +41,19 @@ CREATE TABLE IF NOT EXISTS {table} (
     fonti       JSONB,             -- voce o regola usata per ogni campo
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (ticker, period_end, filed)
-);""" for table, keys in SECTIONS.items())
+);""" for table, keys in SECTIONS.items()) + """
+-- Impaginazione dei prospetti (titoli dei gruppi, voci, ordine): la pagina Bilancio la mostra così com'è
+CREATE TABLE IF NOT EXISTS voci_bilancio (
+    sezione    TEXT NOT NULL,      -- conto_economico | stato_patrimoniale | cash_flow
+    ordine     INTEGER NOT NULL,
+    ruolo      TEXT NOT NULL,      -- gruppo | sottogruppo | voce | di_cui | altre | subtotale | totale | aggiuntiva
+    campo      TEXT,               -- colonna della tabella della sezione (vuota per i titoli)
+    etichetta  TEXT NOT NULL,
+    tipo       TEXT,               -- money | shares | per_share
+    nota       TEXT,
+    principale BOOLEAN NOT NULL DEFAULT false,
+    PRIMARY KEY (sezione, ordine)
+);"""
 
 
 # --- Fonte SEC --------------------------------------------------------------------------------
@@ -192,6 +204,11 @@ def rebuild(ticker: str) -> tuple[Optional[str], int]:
         {"period_end": v.period_end, "filed": v.filed, "fiscal_year": (v.period_end - timedelta(days=7)).year,
          "source": v.source, "currency": v.currency, "values": v.values, "fonti": v.fonti} for v in versions])
     return (versions[0].source if versions else None), len(versions)
+
+
+def save_catalogue() -> None:
+    """Riscrive `voci_bilancio` dal catalogo dei campi (batch e migrazione dello schema)."""
+    db.save_catalogue(sec_standard.catalogue())
 
 
 def versions(ticker: str) -> list[Version]:

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import re
-from datetime import timedelta
 
 from . import bilanci, db, sec_fields, sec_standard, statement_fields
 
@@ -89,26 +88,35 @@ _SEC_CATALOGUE = {view: [(db.column_name(t), sec_fields.SEC_LABELS.get(t) or lab
 
 
 def _standard_view(ticker: str) -> dict:
-    """Bilancio standardizzato (le tabelle usate dai motori): ultima versione di ogni esercizio, con la
-    voce o regola della fonte da cui viene ogni valore."""
-    vs = bilanci.latest(ticker)
-    years = [(v.period_end - timedelta(days=7)).year for v in vs]
-    by_year = dict(zip(years, vs))
+    """Bilancio standardizzato così com'è nel DB: righe e ordine da `voci_bilancio`, valori dalle tabelle
+    conto_economico / stato_patrimoniale / cash_flow (ultima versione di ogni esercizio). Nessun calcolo:
+    righe "Altre ...", subtotali e segni sono già salvati dal batch."""
+    data = db.get_standard_latest(ticker)
+    catalogue = db.get_catalogue()
     sections = []
-    for sid, (title, fields) in sec_standard.SECTIONS.items():
+    years: set[int] = set()
+    origin: set[str] = set()
+    currency = None
+    for sid, (title, _fields) in sec_standard.SECTIONS.items():
+        rows_db = data.get(sid, [])
+        years |= {r["fiscal_year"] for r in rows_db}
+        origin |= {bilanci.SOURCE_LABELS.get(r["source"], r["source"]) for r in rows_db}
+        if rows_db:
+            currency = rows_db[-1]["currency"]
         rows = []
-        for f in fields:
-            values = {str(y): v.values.get(f.key) for y, v in by_year.items()}
-            if all(x is None for x in values.values()):
+        for c in (c for c in catalogue if c["sezione"] == sid):
+            if c["campo"] is None:
+                rows.append({"header": c["etichetta"], "level": 1 if c["ruolo"] == "gruppo" else 2})
                 continue
-            rows.append({"key": f.key, "label": f.label, "kind": f.kind, "key_item": f.key_item, "note": f.note,
-                         "values": values,
-                         "sources": {str(y): (f"{bilanci.SOURCE_LABELS.get(v.source, v.source)}: {v.fonti[f.key]}"
-                                              if f.key in v.fonti else None) for y, v in by_year.items()}})
+            k = c["campo"]
+            rows.append({"key": k, "label": c["etichetta"], "kind": c["tipo"], "role": c["ruolo"],
+                         "key_item": c["principale"], "note": c["nota"],
+                         "values": {str(r["fiscal_year"]): r[k] for r in rows_db},
+                         "sources": {str(r["fiscal_year"]): (f"{bilanci.SOURCE_LABELS.get(r['source'], r['source'])}: "
+                                                             f"{(r['fonti'] or {})[k]}" if k in (r["fonti"] or {}) else None)
+                                     for r in rows_db}})
         sections.append({"id": sid, "title": title, "rows": rows})
-    origin = sorted({bilanci.SOURCE_LABELS.get(v.source, v.source) for v in vs})
-    return {"years": sorted(by_year), "sections": sections, "origin": origin,
-            "currency": vs[-1].currency if vs else None}
+    return {"years": sorted(years), "sections": sections, "origin": sorted(origin), "currency": currency}
 
 
 def statements_view(ticker: str, source: str = "standard") -> dict:

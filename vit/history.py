@@ -137,21 +137,26 @@ def _shares(y: YearData) -> Optional[float]:
 # --- Voci dell'analisi ricavate dai dati SEC ---------------------------------
 
 def _year_data(v: dict[str, float], end: date) -> YearData:
-    """Voci dell'analisi dai campi standard (`vit/sec_standard.py`)."""
-    pretax, interest = v.get("utile_ante_imposte"), v.get("interessi_passivi")
+    """Voci dell'analisi dai campi standard (`vit/sec_standard.py`). Nel DB costi e uscite sono negativi
+    (`sec_standard.NEGATIVE`); l'analisi li usa come importi positivi."""
+    def cost(k):
+        x = v.get(k)
+        return None if x is None else -x
+
+    pretax, interest = v.get("utile_ante_imposte"), cost("interessi_passivi")
     ebit = pretax + interest if pretax is not None and interest is not None else v.get("reddito_operativo")
-    opcf, capex = v.get("flusso_operativo"), v.get("capex")
+    opcf, capex = v.get("flusso_operativo"), cost("capex")
     return YearData(
         year=(end - timedelta(days=7)).year,
         revenue=v.get("ricavi"), gross_profit=v.get("utile_lordo"), operating_income=v.get("reddito_operativo"),
         ebit=ebit, net_income=v.get("utile_netto"), interest_expense=interest, pretax_income=pretax,
-        tax_provision=v.get("imposte"), diluted_shares=v.get("azioni_medie_diluite"),
+        tax_provision=cost("imposte"), diluted_shares=v.get("azioni_medie_diluite"),
         total_assets=v.get("totale_attivo"), current_assets=v.get("attivo_corrente"),
         current_liabilities=v.get("passivo_corrente"), total_liabilities=v.get("totale_passivo"),
         total_debt=v.get("debito_totale"), cash=v.get("cassa_e_investimenti"), equity=v.get("patrimonio_netto"),
         goodwill_intangibles=v.get("avviamento_e_intangibili"), shares=v.get("azioni_in_circolazione"),
         operating_cf=opcf, capex=capex, fcf=opcf - capex if opcf is not None and capex is not None else None,
-        dividends_paid=v.get("dividendi_pagati"), buybacks=v.get("riacquisti_azioni"), sbc=v.get("compensi_in_azioni"),
+        dividends_paid=cost("dividendi_pagati"), buybacks=cost("riacquisti_azioni"), sbc=v.get("compensi_in_azioni"),
         d_and_a=v.get("ammortamenti"), operating_leases=v.get("leasing_operativi"),
     )
 

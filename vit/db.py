@@ -34,7 +34,7 @@ from typing import Optional
 
 from . import statement_fields
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 MAX_IDENTIFIER = 63  # limite di PostgreSQL per i nomi di colonna
 
 
@@ -282,7 +282,16 @@ def _init_schema(c) -> None:
         c.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS period_end DATE")
         _columns[table] = _existing_columns(c, table)
         _add_columns(c, table, cols)
+    if version < 9:
+        # v9: le tabelle standard contengono il prospetto completo (righe calcolate, costi e uscite negativi,
+        # colonne nell'ordine di lettura): si ricreano e si ricalcolano con `python -m vit.batch --solo-ricalcolo`.
+        if version >= 8:
+            c.execute("DROP TABLE IF EXISTS conto_economico, stato_patrimoniale, cash_flow")
+        c.execute("UPDATE companies SET standard_updated_at = NULL")
     c.execute(STANDARD_SCHEMA)
+    if version < 9:
+        from .sec_standard import catalogue
+        _write_catalogue(c, catalogue())
     c.execute(sec_views_sql())
     if version < 7:
         # v7: revisione dei parametri delle strategie. Le ipotesi di valutazione diventano fisse e i
@@ -418,6 +427,40 @@ def save_standard(ticker: str, versions: list[dict]) -> None:
                     cp.write_row([ticker, v["period_end"], v["filed"], v["fiscal_year"], v["source"], v["currency"],
                                   *(v["values"].get(k) for k in keys), Jsonb(fonti)])
         c.execute("UPDATE companies SET standard_updated_at = now() WHERE ticker = %s", (ticker,))
+
+
+def _write_catalogue(c, rows: list[dict]) -> None:
+    c.execute("DELETE FROM voci_bilancio")
+    cols = ["sezione", "ordine", "ruolo", "campo", "etichetta", "tipo", "nota", "principale"]
+    with c.cursor() as cur, cur.copy(f"COPY voci_bilancio ({', '.join(cols)}) FROM STDIN") as cp:
+        for r in rows:
+            cp.write_row([r[k] for k in cols])
+
+
+def save_catalogue(rows: list[dict]) -> None:
+    with _conn() as c:
+        _write_catalogue(c, rows)
+
+
+def get_catalogue() -> list[dict]:
+    """Righe dei prospetti (`voci_bilancio`) in ordine."""
+    with _conn() as c:
+        return c.execute("SELECT * FROM voci_bilancio ORDER BY "
+                         "array_position(ARRAY['conto_economico','stato_patrimoniale','cash_flow'], sezione), ordine"
+                         ).fetchall()
+
+
+def get_standard_latest(ticker: str) -> dict[str, list[dict]]:
+    """Per ogni tabella standard, l'ultima versione di ogni esercizio (il bilancio come è noto oggi), righe
+    così come sono nel DB."""
+    from .bilanci import SECTIONS
+
+    out = {}
+    with _conn() as c:
+        for t in SECTIONS:
+            out[t] = c.execute(f"SELECT DISTINCT ON (period_end) * FROM {t} WHERE ticker = %s "
+                               "ORDER BY period_end, filed DESC", (ticker,)).fetchall()
+    return out
 
 
 def get_standard(ticker: str) -> list[dict]:
